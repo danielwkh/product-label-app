@@ -322,6 +322,16 @@ const rewarm = countingEnv();
 await api.onRequestGet({ request: request('/api/bootstrap'), env: rewarm.env });
 check('重建後又回到 0 次商品表查詢', rewarm.counter.products === 0, `${rewarm.counter.products} 次`);
 
+// 健康檢查要能看出「快取在不在、新不新」——這是診斷額度爆掉的核心資訊
+const healthCache = await (await freshHealth.json().catch(() => ({})));
+const healthNow = await (await (await import('../functions/api/[[path]].js')).onRequestGet({ request: request('/api/health'), env })).json();
+check('/api/health 會回報商品快取狀態', healthNow.cache && healthNow.cache.products
+  && healthNow.cache.products.exists === true, JSON.stringify(healthNow.cache && healthNow.cache.products));
+check('快取 revision 與目前版本一致（match = true）', healthNow.cache.products.match === true,
+  `cache=${healthNow.cache.products.revision} match=${healthNow.cache.products.match}`);
+check('標籤快取狀態也一併回報', healthNow.cache && healthNow.cache.labels
+  && healthNow.cache.labels.exists === true, JSON.stringify(healthNow.cache && healthNow.cache.labels));
+
 console.log('\n=== 7f. 電腦改名 → 其他裝置（手機）真的看得到 ===');
 const renameTarget = uploaded[0].id;
 const revBeforeDesktopRename = (await (await api.onRequestGet({ request: request('/api/meta'), env })).json()).labelsRevision;

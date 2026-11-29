@@ -57,7 +57,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'r2-cache-1';
+const BUILD = 'r2-cache-2';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -175,8 +175,11 @@ async function readTableCache(env, key, expectedRevision) {
 function writeTableCache(env, key, revision, rows, context) {
   if (!env.LABELS) return;
   try {
-    const put = env.LABELS.put(key, JSON.stringify({ revision: String(revision), rows, savedAt: now() }), {
-      httpMetadata: { contentType: 'application/json; charset=utf-8' }
+    const stamp = now();
+    const put = env.LABELS.put(key, JSON.stringify({ revision: String(revision), rows, savedAt: stamp }), {
+      httpMetadata: { contentType: 'application/json; charset=utf-8' },
+      // revision 也放進 metadata：健康檢查只要 head() 就知道快取新不新，不必下載 3MB
+      customMetadata: { revision: String(revision), rows: String(rows.length), savedAt: stamp }
     }).catch(err => console.warn('writeTableCache failed', key, String((err && err.message) || err)));
     if (context && typeof context.waitUntil === 'function') context.waitUntil(put);
   } catch (err) {
@@ -211,6 +214,30 @@ async function loadLabels(env, revision, context) {
   return rows;
 }
 
+/** 診斷用：快取物件是否存在、裡面記的 revision 是多少（只用 R2 head，不碰 D1） */
+async function cacheStatus(env, expectedProductsRev, expectedLabelsRev) {
+  const out = {};
+  const inspect = async (key, expected, name) => {
+    if (!env.LABELS) { out[name] = { exists: false, reason: 'no-r2-binding' }; return; }
+    try {
+      const head = await env.LABELS.head(key);
+      if (!head) { out[name] = { exists: false }; return; }
+      const meta = head.customMetadata || {};
+      out[name] = {
+        exists: true,
+        revision: meta.revision || null,
+        rows: meta.rows || null,
+        match: expected == null ? null : String(meta.revision) === String(expected)
+      };
+    } catch (err) {
+      out[name] = { exists: false, error: String((err && err.message) || err) };
+    }
+  };
+  await inspect(PRODUCTS_CACHE_KEY, expectedProductsRev, 'products');
+  await inspect(LABELS_CACHE_KEY, expectedLabelsRev, 'labels');
+  return out;
+}
+
 /* --------------------------------------------------------------- GET */
 
 export async function onRequestGet({ request, env, context }) {
@@ -225,6 +252,7 @@ export async function onRequestGet({ request, env, context }) {
         await ensureSchema(env);
         await ensureSchema(env);
         const meta = await readMeta(env, ['products_revision', 'labels_revision', 'mime_fix_0006']);
+        out.cache = await cacheStatus(env, meta.products_revision || '0', meta.labels_revision || '0');
         out.productsRevision = meta.products_revision || '0';
         out.labelsRevision = meta.labels_revision || '0';
         out.metaTable = Boolean(meta.products_revision);
@@ -236,6 +264,7 @@ export async function onRequestGet({ request, env, context }) {
         //   2) D1 完全讀不到（額度用完 / 逾時）→ 要誠實回報 ok:false，避免又被誤判成「沒啟用」
         out.metaTable = false;
         out.schemaError = schemaError || String((err && err.message) || err);
+        out.cache = await cacheStatus(env, null, null);   // revision 未知，只看有沒有物件
         if (isQuotaError(out.schemaError)) {
           out.ok = false;
           out.error = out.schemaError;
