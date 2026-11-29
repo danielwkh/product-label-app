@@ -76,9 +76,56 @@ tar czf backup/files-$(date +%F).tar.gz -C data files
 再讓 fnOS 的排程（或 rsync）把 `backup/` 同步到另一顆硬碟／另一台機器。
 **Mac 一睡、VM 一壞，資料就只有這份備份。**
 
-## 五、測試
+## 五、每天自動備份（建議做法：Cloudflare 當主服務，資料每天落在 NAS）
+
+不用搬家，也不用維運伺服器：**服務照舊跑在 Cloudflare，NAS 每天抓一份完整備份**。
+哪天雲端停擺（額度用完、政策改變、意外），直接用備份啟動自架版即可。
+
+```bash
+# 手動跑一次看看
+DATA_DIR=/vol1/label-app/data node server/backup-from-cloud.mjs
+```
+
+做的事：
+1. 抓商品 + 標籤 + 配對 → 寫進 `data/labels.sqlite`
+2. **只下載本機沒有的標籤檔案本體** → `data/files/objects/`（第二次之後幾乎不耗流量）
+3. 留一份當日 SQLite 快照 → `data/snapshots/labels-YYYY-MM-DD.sqlite`（預設保留 30 天）
+4. 寫 `manifest-YYYY-MM-DD.json`（筆數、檔案數、版本號）
+5. 雲端讀不到時 **不會動上一份備份**，只記錄原因並回結束碼 2
+
+### fnOS 排程（每天 03:00）
+
+fnOS → 控制台 → 工作排程（或 SSH 用 `crontab -e`）：
+
+```cron
+0 3 * * * cd /vol1/label-app/repo && DATA_DIR=/vol1/label-app/data /usr/bin/node server/backup-from-cloud.mjs >> /vol1/label-app/backup.log 2>&1
+```
+
+用 Docker 跑的話：
+
+```bash
+docker exec label-app node server/backup-from-cloud.mjs
+```
+
+> 備份目錄請放在 fnOS 會被「快照／RAID／外接硬碟同步」涵蓋的位置。
+> 別只放在同一顆碟上 —— 那不是備份，是複本。
+
+### 從備份還原（雲端真的不能用時）
+
+```bash
+# 1) 把某一天的快照放回資料目錄
+cp data/snapshots/labels-2026-11-30.sqlite data/labels.sqlite
+# 2) 起自架版
+DATA_DIR=/vol1/label-app/data node server/index.mjs     # 或 docker compose up -d
+# 3) 手機把網址換成自架版（先確認 HTTPS：Tunnel 或 Tailscale，見第三節）
+```
+
+還原流程本身也有測試（`node server/backup-smoke.mjs` 第 4 段：拿快照起服務，商品／標籤／檔案／`.wdfx` 類型全部一致）。
+
+## 六、測試
 
 ```bash
 cd server && npm install
-node smoke.mjs     # 18 項：health / 商品 / .wdfx 上傳下載 / 靜態檔 / 重開後資料還在
+node smoke.mjs          # 18 項：health / 商品 / .wdfx 上傳下載 / 靜態檔 / 重開後資料還在
+node backup-smoke.mjs   # 13 項：備份 / 不重複下載 / 雲端掛掉不破壞舊備份 / 從快照還原
 ```

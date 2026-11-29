@@ -1448,3 +1448,21 @@ match-engine 23/23、excel-diff 24/24、cloud 全部。`sw-v6.js` → `v23`。
 `"cache":{"products":{"exists":true,"revision":"…","match":true}}`。
 
 監測：`/home/user/work/watch-prod.mjs`（每 10 分鐘寫入 `prod-watch.log`）。
+
+---
+
+## 30. 方案 4：Cloudflare 當主服務 + 每天自動備份到 NAS
+
+新增 `server/backup-from-cloud.mjs`（每天跑一次）：
+
+1. 抓 `/api/bootstrap`（商品 + 標籤 + 配對）→ 寫進 `data/labels.sqlite`
+2. **只下載本機沒有的標籤檔案本體**（`r2.head` 判斷）→ 第二次之後幾乎不耗流量
+3. 每日 SQLite 快照 `data/snapshots/labels-YYYY-MM-DD.sqlite`（`db.backup()`，可還原到任何一天，預設保留 30 份）
+4. `manifest-YYYY-MM-DD.json`（筆數 / 檔案數 / 版本號）
+5. **雲端讀不到時不動任何舊備份**，翻成人話記錄原因，回結束碼 2（排程不會誤報成功，也不會刪東西）
+
+`server/backup-smoke.mjs`（13 項，全過）：
+連不上雲端 → code 2 且保留舊備份；第一次備份下載 2 個檔案本體；第二次 0 個（不重複下載）；
+SQLite 筆數正確；manifest 正確；**用快照啟動自架版後商品／標籤／`.wdfx` 類型／檔案全部一致**。
+
+`server/smoke.mjs` 18/18 仍綠。部署說明寫進 `server/README.md` 第五節（含 fnOS crontab 與還原步驟）。

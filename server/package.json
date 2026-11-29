@@ -5,7 +5,11 @@
   "scripts": {
     "start": "node index.mjs",
     "smoke": "node smoke.mjs",
-    "import": "node import-from-cloud.mjs"
+    "import": "node import-from-cloud.mjs",
+    "backup": "node backup-from-cloud.mjs",
+    "backup:test": "node backup-smoke.mjs",
+    "import:cloud": "node import-from-cloud.mjs",
+    "import:backup": "node import-from-backup.mjs"
   },
   "keywords": [],
   "author": "",
