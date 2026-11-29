@@ -57,7 +57,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'r2-cache-2';
+const BUILD = 'r2-cache-3';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -172,18 +172,26 @@ async function readTableCache(env, key, expectedRevision) {
   }
 }
 
-function writeTableCache(env, key, revision, rows, context) {
-  if (!env.LABELS) return;
+/**
+ * 寫回 R2 快取。
+ * ⚠️ 一定要 await：先前用 context.waitUntil() 在正式環境「看起來有寫、其實沒寫成」，
+ *    結果 /api/health 的 cache.products.exists 一直是 false ——
+ *    等於每次開頁都真的掃了 22,481 列，免費額度就是這樣燒完的。
+ * 這裡改成同步等待；只有「快取沒有、真的掃了一次 D1」的路徑才會付出這個延遲。
+ */
+async function writeTableCache(env, key, revision, rows) {
+  if (!env.LABELS) return false;
   try {
     const stamp = now();
-    const put = env.LABELS.put(key, JSON.stringify({ revision: String(revision), rows, savedAt: stamp }), {
+    await env.LABELS.put(key, JSON.stringify({ revision: String(revision), rows, savedAt: stamp }), {
       httpMetadata: { contentType: 'application/json; charset=utf-8' },
       // revision 也放進 metadata：健康檢查只要 head() 就知道快取新不新，不必下載 3MB
       customMetadata: { revision: String(revision), rows: String(rows.length), savedAt: stamp }
-    }).catch(err => console.warn('writeTableCache failed', key, String((err && err.message) || err)));
-    if (context && typeof context.waitUntil === 'function') context.waitUntil(put);
+    });
+    return true;
   } catch (err) {
     console.warn('writeTableCache failed', key, String((err && err.message) || err));
+    return false;
   }
 }
 
@@ -200,7 +208,7 @@ async function loadProducts(env, revision, context) {
   if (cached) return cached;
   const result = await env.DB.prepare(PRODUCTS_SQL).all();
   const rows = result.results || [];
-  writeTableCache(env, PRODUCTS_CACHE_KEY, revision, rows, context);
+  await writeTableCache(env, PRODUCTS_CACHE_KEY, revision, rows);
   return rows;
 }
 
@@ -210,7 +218,7 @@ async function loadLabels(env, revision, context) {
   if (cached) return cached;
   const result = await env.DB.prepare(LABELS_SQL).all();
   const rows = result.results || [];
-  writeTableCache(env, LABELS_CACHE_KEY, revision, rows, context);
+  await writeTableCache(env, LABELS_CACHE_KEY, revision, rows);
   return rows;
 }
 

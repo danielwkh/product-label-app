@@ -322,6 +322,19 @@ const rewarm = countingEnv();
 await api.onRequestGet({ request: request('/api/bootstrap'), env: rewarm.env });
 check('重建後又回到 0 次商品表查詢', rewarm.counter.products === 0, `${rewarm.counter.products} 次`);
 
+// 迴歸測試：快取「寫入」必須在回應前完成（正式站曾因為用 waitUntil 而永遠沒寫成功）
+await r2.delete('cache/products.json');
+await r2.delete('cache/labels.json');
+const coldEnv = { ...env };
+await api.onRequestGet({ request: request('/api/bootstrap'), env: coldEnv });
+await new Promise(resolve => setTimeout(resolve, 5));   // 不給任何「稍後才寫」的機會
+const writtenNow = await r2.head('cache/products.json');
+check('回應結束時，商品快取已經真的寫進 R2（不是 waitUntil 之後才寫）', Boolean(writtenNow),
+  writtenNow ? `revision=${writtenNow.customMetadata && writtenNow.customMetadata.revision}` : '(沒有)');
+const writtenMeta = writtenNow && writtenNow.customMetadata ? writtenNow.customMetadata : {};
+check('快取物件有帶 revision metadata（健康檢查才不用下載整包）',
+  Boolean(writtenMeta.revision), JSON.stringify(writtenMeta));
+
 // 健康檢查要能看出「快取在不在、新不新」——這是診斷額度爆掉的核心資訊
 const healthCache = await (await freshHealth.json().catch(() => ({})));
 const healthNow = await (await (await import('../functions/api/[[path]].js')).onRequestGet({ request: request('/api/health'), env })).json();

@@ -1420,3 +1420,31 @@ match-engine 23/23、excel-diff 24/24、cloud 全部。`sw-v6.js` → `v23`。
 `label-edit` 新增 §18（18 項，含「未配對不能被亂配」「確認後批次重新配對不可覆蓋」「跳過時要告知」）
 → **186/186**；ui 全部、api 83/83、filetype 30/30、match-engine 23/23、excel-diff 24/24、cloud 全部。
 `sw-v6.js` → `v24`。
+
+---
+
+## 29. 找到額度一直爆的真正原因：R2 快取「從來沒寫成功」
+
+`/api/health` 新增診斷（`cache.products` / `cache.labels`：在不在、revision 是否相符），
+正式站回報：
+
+```json
+{"ok":false,"build":"r2-cache-2", ... , "cache":{"products":{"exists":false},"labels":{"exists":false}}}
+```
+
+**也就是：上一次（§24）做的 R2 大表快取，在正式環境一個字都沒寫進去。**
+
+原因：`writeTableCache()` 用 `context.waitUntil()` 把 `R2.put()` 丟到背景。
+在 Pages Functions 裡那個 promise 在回應結束後沒有真的完成 → 快取永遠不存在 →
+**每次開頁（任何裝置）仍然掃 22,481 列**，`5,000,000 ÷ 22,481 ≈ 222` 次就爆。
+這完全解釋了為什麼「明明做了快取，額度還是當天就見底」。
+
+**修正**：`writeTableCache()` 改成 `await`，並在回應前確認寫入完成（只有「快取沒有、真的掃了一次 D1」那條路徑才付這個延遲）。
+新增迴歸測試（`api-integration` §7e）：
+「回應結束時，商品快取已經真的寫進 R2（不是 waitUntil 之後才寫）」→ **88/88**。
+
+**驗證方式**：額度重置（UTC 00:00 / 香港 08:00）後第一次開網頁會建立快取；
+之後 `https://product-label-app.pages.dev/api/health` 應該出現
+`"cache":{"products":{"exists":true,"revision":"…","match":true}}`。
+
+監測：`/home/user/work/watch-prod.mjs`（每 10 分鐘寫入 `prod-watch.log`）。
