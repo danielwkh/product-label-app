@@ -1,0 +1,19 @@
+{
+  "name": "label-app-selfhosted",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.mjs",
+    "smoke": "node smoke.mjs",
+    "import": "node import-from-cloud.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "自架版（fnOS / Docker）：同一支 API 跑在本地 SQLite + 本地檔案",
+  "dependencies": {
+    "better-sqlite3": "^12.11.1"
+  },
+  "type": "module",
+  "private": true
+}

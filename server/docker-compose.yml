@@ -1,0 +1,16 @@
+# fnOS：應用中心 → Docker → 新增「Compose」專案，貼上以下內容即可
+# 或者在 NAS 的終端機：cd repo && docker compose -f server/docker-compose.yml up -d --build
+services:
+  label-app:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    container_name: label-app
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      # 資料放 NAS 的實體磁碟（務必放在會被備份的位置）
+      - ./data:/data
+    environment:
+      - TZ=Asia/Hong_Kong

@@ -4,3 +4,4 @@ node_modules/
 .mf/
 .wrangler/
 .DS_Store
+server/data/
