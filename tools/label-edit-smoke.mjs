@@ -1007,6 +1007,69 @@ check('新檔自動接回舊標籤的配對', carriedMatchCount === 1 && carried
 check('新檔有記錄配對到的商品名稱', carriedMatchLabel.matchedProductName === '富士蘋果 一箱', carriedMatchLabel.matchedProductName);
 check('配對套用後暫存清空（不會重複套）', (await replaceApp.applyPendingReplaceMatches()) === 0);
 
+/* ------------------------------- 21. C 案：同名只留最新（一鍵清掉同名舊版本） */
+console.log('\n=== 21. 同名只留最新 ===');
+const keepNewestApp = window.app;
+state.labels = {
+  'nw-old': {
+    id: 'nw-old', filename: '洗髮精_標籤_7x4cm.wdfx', nameFromFile: '洗髮精', hash: 'h1',
+    productId: 42, matchedProductName: '洗髮精 400ml', matchSource: 'manual', matchConfidence: 'high',
+    uploadedAt: '2026-11-01T02:00:00.000Z', uploaded: true, remote: true
+  },
+  'nw-mid': {
+    id: 'nw-mid', filename: '洗髮精_標籤_7x4cm.wdfx', nameFromFile: '洗髮精', hash: 'h2',
+    uploadedAt: '2026-11-10T02:00:00.000Z', uploaded: true, remote: true
+  },
+  'nw-new': {
+    id: 'nw-new', filename: '洗髮精_標籤_7x4cm.wdfx', nameFromFile: '洗髮精', hash: 'h3',
+    uploadedAt: '2026-11-18T02:00:00.000Z', uploaded: true, remote: true
+  },
+  'nw-other': {
+    id: 'nw-other', filename: '沐浴乳_標籤_7x4cm.wdfx', nameFromFile: '沐浴乳', hash: 'h9',
+    productId: 43, matchedProductName: '沐浴乳', matchSource: 'manual',
+    uploadedAt: '2026-11-05T02:00:00.000Z', uploaded: true, remote: true
+  },
+  'nw-new-paired': {
+    id: 'nw-new-paired', filename: '牙膏_標籤_7x4cm.wdfx', nameFromFile: '牙膏', hash: 'h10',
+    productId: 44, matchedProductName: '牙膏', matchSource: 'manual',
+    uploadedAt: '2026-11-18T02:00:00.000Z', uploaded: true, remote: true
+  },
+  'nw-old-paired': {
+    id: 'nw-old-paired', filename: '牙膏_標籤_7x4cm.wdfx', nameFromFile: '牙膏', hash: 'h11',
+    productId: 99, matchedProductName: '舊的配對', matchSource: 'manual',
+    uploadedAt: '2026-11-01T02:00:00.000Z', uploaded: true, remote: true
+  }
+};
+
+const newestPlan = keepNewestApp.newestSameNameExtras(Object.values(state.labels));
+const shampooPlan = newestPlan.find(item => item.keeper.id === 'nw-new');
+check('同名多版本會被分成一組', Boolean(shampooPlan), newestPlan.map(item => item.keeper.id).join(','));
+check('每組只留最新上傳的那一筆', shampooPlan && shampooPlan.remove.length === 2
+  && shampooPlan.remove.every(label => label.id !== 'nw-new'),
+  shampooPlan ? shampooPlan.remove.map(label => label.id).join(',') : '無');
+check('最新的沒配對時，會找到可以搬配對的舊標籤', shampooPlan && shampooPlan.donor && shampooPlan.donor.id === 'nw-old',
+  shampooPlan && shampooPlan.donor ? shampooPlan.donor.id : '無');
+check('不同檔名不會被併在一起（沐浴乳）', !newestPlan.some(item => item.keeper.id === 'nw-other'),
+  newestPlan.map(item => item.keeper.id).join(','));
+const toothpastePlan = newestPlan.find(item => item.keeper.id === 'nw-new-paired');
+check('最新的那筆已配對時就不搬（避免蓋掉新配對）', toothpastePlan && toothpastePlan.donor === null,
+  String(toothpastePlan && toothpastePlan.donor));
+
+// 實際按一次按鈕（confirm 已在測試開頭自動回 true）
+const removedBefore = Object.keys(state.labels).length;
+document.getElementById('dupKeepNewestBtn').click();
+await new Promise(resolve => setTimeout(resolve, 400));
+const remainingShampoo = Object.values(state.labels).filter(label => label.filename.includes('洗髮精'));
+check('按下按鈕後每組只剩一筆', remainingShampoo.length === 1, String(remainingShampoo.length));
+check('留下的是最新的一筆', remainingShampoo[0] && remainingShampoo[0].id === 'nw-new',
+  remainingShampoo[0] ? remainingShampoo[0].id : '無');
+check('舊那筆的配對已搬到最新那筆', remainingShampoo[0] && remainingShampoo[0].productId === 42
+  && remainingShampoo[0].matchedProductName === '洗髮精 400ml',
+  remainingShampoo[0] ? `${remainingShampoo[0].productId} / ${remainingShampoo[0].matchedProductName}` : '無');
+check('沒有動到不同檔名的標籤', Boolean(state.labels['nw-other']), '還存在');
+check('有刪掉東西（不是空按）', Object.keys(state.labels).length < removedBefore,
+  `${removedBefore} → ${Object.keys(state.labels).length}`);
+
 /* --------------------------------------------------------- 結果 */
 const failed = results.filter(r => !r.ok);
 console.log(`\n=== 結果：${results.length - failed.length} / ${results.length} 通過 ===`);

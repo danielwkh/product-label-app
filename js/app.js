@@ -1445,6 +1445,39 @@ function extraDuplicateIds(labels) {
   return [...extras];
 }
 
+/**
+ * C 案：同一個「原始檔名」的多個版本（改名或改版重上傳造成的）→ 每組只留最新上傳的那一筆。
+ * 回傳 [{ keeper, donor, remove[] }]：donor 是「配對可以搬過來」的舊標籤（最新的那筆還沒配對時才有）。
+ */
+const MATCH_TRANSFER_FIELDS = ['productId', 'matchedProductName', 'matchSource', 'matchScore',
+  'matchConfidence', 'matchGap', 'matchWhy'];
+
+function sameNameFileKey(name) {
+  return stripExtension(String(name || '')).toLowerCase().replace(/[^0-9a-z\u3400-\u9fff]+/g, '');
+}
+
+function labelTimeOf(label) {
+  return Date.parse(label.uploadedAt || label.createdAt || label.updatedAt || '') || 0;
+}
+
+function newestSameNameExtras(labels) {
+  const groups = groupBy(labels, label => sameNameFileKey(label.filename || label.nameFromFile || '') || null);
+  const plan = [];
+  for (const list of groups.values()) {
+    if (!list || list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => (labelTimeOf(b) - labelTimeOf(a))
+      || ((b.productId != null ? 1 : 0) - (a.productId != null ? 1 : 0)));
+    const keeper = sorted[0];
+    const donor = keeper.productId == null
+      ? (list.find(label => label.id !== keeper.id && label.matchSource === 'manual' && label.productId != null)
+        || list.find(label => label.id !== keeper.id && label.productId != null)
+        || null)
+      : null;
+    plan.push({ keeper, donor, remove: list.filter(label => label.id !== keeper.id) });
+  }
+  return plan;
+}
+
 // 刪除標籤：雲端（R2 + D1）、本機（IndexedDB + Blob）、商品連結一起處理
 async function deleteLabels(ids, options = {}) {
   const targets = ids.map(id => state.labels[id]).filter(Boolean);
@@ -3276,6 +3309,40 @@ function bindEvents() {
     toast(`已刪除 ${removed} 筆重複標籤`);
   });
 
+  $('dupKeepNewestBtn').addEventListener('click', async () => {
+    const plan = newestSameNameExtras(Object.values(state.labels));
+    const extras = plan.flatMap(item => item.remove.map(label => label.id));
+    if (!extras.length) {
+      toast('沒有「同名不同版本」的重複標籤');
+      return;
+    }
+    const preview = plan.slice(0, 4)
+      .map(item => `・${item.keeper.filename || item.keeper.nameFromFile}（保留最新）`).join('\n');
+    const more = plan.length > 4 ? `\n…還有 ${plan.length - 4} 組` : '';
+    if (!confirm(`有 ${plan.length} 組同名檔案，共 ${extras.length} 筆多餘：\n${preview}${more}\n\n`
+      + '每組保留「最新上傳」的那一筆；如果最新的那筆還沒配對，會把舊那筆的配對搬過去。\n'
+      + '雲端檔案也會一起刪除，無法復原。確定嗎？')) return;
+    let moved = 0;
+    const movedIds = [];
+    for (const item of plan) {
+      if (!item.donor) continue;
+      const keep = item.keeper;
+      for (const field of MATCH_TRANSFER_FIELDS) keep[field] = item.donor[field] ?? null;
+      keep.updatedAt = nowISO();
+      try { await db.putLabel(keep); } catch (err) { console.warn('[keepNewest] 配對搬移儲存失敗', err); }
+      movedIds.push(keep.id);
+      moved += 1;
+    }
+    const removed = await deleteLabels(extras);
+    if (movedIds.length) {
+      await markLabelDirty(movedIds);
+      try { await syncMatchMetadata(); } catch { /* 失敗會留在待上傳 */ }
+    }
+    updateStats();
+    renderMatchList();
+    toast(`已刪除 ${removed} 筆同名舊檔${moved ? `，並搬移 ${moved} 筆配對` : ''}`);
+  });
+
   $('dupSelectAllBtn').addEventListener('click', () => {
     const extras = extraDuplicateIds(Object.values(state.labels));
     for (const id of extras) state.selectedLabelIds.add(id);
@@ -3705,6 +3772,7 @@ window.app = {
   findSameNameConflicts,
   replaceConflictsWithNewFiles,
   applyPendingReplaceMatches,
+  newestSameNameExtras,
   acceptSuggestion,
   acceptSelectedSuggestions,
   isSizeReview,
