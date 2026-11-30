@@ -772,8 +772,8 @@ async function loadCloudData() {
           try {
             const labelData = await api.labelList();
             // revision 對得上才允許「移除本機已被雲端刪除的標籤」，避免拿舊清單誤刪
-            const revisionMatches = !labelData.labelsRevision
-              || String(labelData.labelsRevision) === String(meta.labelsRevision);
+            const revisionMatches = !labelData.degraded && (!labelData.labelsRevision
+              || String(labelData.labelsRevision) === String(meta.labelsRevision));
             const merged = mergeRemoteLabels(labelData.labels || [], { prune: revisionMatches });
             if (merged.removed.length) {
               await applyRemoteDeletions(merged.removed);
@@ -812,14 +812,21 @@ async function loadCloudData() {
     }
 
     if (meta && meta.degraded) {
-      // 雲端有回應但資料庫讀不到（例如 D1 額度用完）→ 說清楚，不要只顯示 500
-      state.cloudEnabled = false;
+      // 雲端有回應但資料庫讀不到（例如 D1 額度用完）
+      // 以前這裡直接放棄 → 連「預覽標籤」都會失敗。
+      // 現在改成往下走 bootstrap 的救援路徑：後端會用最後一份 R2 快取服務（唯讀）。
       state.cloudError = humanizeCloudError(meta.schemaError || '雲端資料庫暫時不可用');
-      showStatus('cloudStatus', `目前使用本機資料：${state.cloudError}`, 'error');
-      return false;
+      showStatus('cloudStatus', `雲端資料庫暫時不可用（${state.cloudError}），改用最後同步的快取…`, 'warn');
     }
 
     const data = await api.bootstrap(meta && meta.revision);
+    if (data && data.degraded && !data.products && !data.labels) {
+      // 連快取都沒有 → 只能本機作業
+      state.cloudEnabled = false;
+      state.cloudError = humanizeCloudError(data.error || state.cloudError || '雲端資料庫暫時不可用');
+      showStatus('cloudStatus', `目前使用本機資料：${state.cloudError}`, 'error');
+      return false;
+    }
     if (!data || !data.cloud) {
       state.cloudEnabled = false;
       state.cloudError = humanizeCloudError(data && data.error ? data.error : '雲端 API 未啟用');
@@ -853,8 +860,11 @@ async function loadCloudData() {
       }]));
     }
 
-    const bootstrapRevisionMatches = !data.labelsRevision
-      || String(data.labelsRevision) === String((meta && meta.labelsRevision) || data.labelsRevision);
+    // 額度用完時後端會回「最後一份快取」（stale/degraded）：這份可能比較舊，
+    // 所以絕對不能拿來當「雲端已刪除」的依據，否則本機新標籤會被誤刪。
+    state.cloudStale = Boolean(data.stale || data.degraded);
+    const bootstrapRevisionMatches = !state.cloudStale && (!data.labelsRevision
+      || String(data.labelsRevision) === String((meta && meta.labelsRevision) || data.labelsRevision));
     const mergedLabels = mergeRemoteLabels(remoteLabels, { prune: bootstrapRevisionMatches });
     if (mergedLabels.removed.length) {
       await applyRemoteDeletions(mergedLabels.removed);
@@ -896,8 +906,13 @@ async function loadCloudData() {
       }
     }
 
+    if (state.cloudStale) {
+      showStatus('cloudStatus', '雲端今日額度用完，目前顯示「最後同步」的資料（唯讀）。'
+        + '這段時間的改名／配對都存在本機，額度恢復後會自動補送。', 'warn');
+    }
+
     if (data) {
-      if (data.productsRevision != null) await db.setMeta('cloudProductsRevision', String(data.productsRevision)).catch(() => {});
+      if (data.productsRevision != null && !state.cloudStale) await db.setMeta('cloudProductsRevision', String(data.productsRevision)).catch(() => {});
       if (data.labelsRevision != null) await db.setMeta('cloudLabelsRevision', String(data.labelsRevision)).catch(() => {});
     }
     const base = hasRemote

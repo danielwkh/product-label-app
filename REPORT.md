@@ -1599,3 +1599,52 @@ SQLite 筆數正確；manifest 正確；**用快照啟動自架版後商品／�
 ### 測試
 label-edit **224/224**（§22 新增 10 項：名稱完整、無 `…`、獨立一行、CSS 尺寸、主色按鈕 width:auto、預覽 2 行），
 api 102/102、ui 全部、filetype 30/30、cloud 全部、excel-diff 24/24、match-engine 23/23。
+
+---
+
+## 35. 額度用完了嗎？→ 是，而且是重開機後 1 小時內燒完；先把「額度用完就不能用」這件事修掉
+
+### 現場證據（2026-11-19 01:18 UTC = 09:18 HKT，重開約 1 小時後）
+
+```
+GET /api/health →
+  ok:false, build:replace-1
+  error: "D1_ERROR: Your account has exceeded D1's free tier daily row read limit"
+  d1:true, r2:true
+  cache.products { exists:true, revision:"548", rows:"22574" }
+  cache.labels   { exists:true, revision:"1221", rows:"390" }
+GET /api/meta → 200, degraded:true, x-d1-rows-read: 2
+```
+
+重點：**兩張 R2 快取都還在、而且版本沒變（548 / 1221）**。
+所以不是「每次開頁掃 22,574 列」，也不是快取失效；是別的請求／帳號層級的讀取把 500 萬列燒掉。
+（免費額度是「帳號層級」，同帳號其他 Worker／D1 的讀取也會一起算。）
+
+### 真正該修的：額度用完 ＝ 整個 App 不能用
+
+截圖那個錯誤是點「預覽」時 `/api/labels/<id>/file` 要查 D1 拿 `r2_key`，D1 一掛就整個檔案拿不到，
+但**檔案本體在 R2 好好的**、key 就是 `labels/<id>.<ext>`。
+
+### 改動（`resilient-1`）
+
+| 端點 | 之前 | 之後 |
+| --- | --- | --- |
+| `/api/labels/<id>/file` | 先查 D1，查不到就 500 | D1 讀不到 → **用 R2 `list({prefix:'labels/<id>.'})` 直接找檔案**，預覽／下載照常 |
+| `/api/labels` | D1 一掛就 500 | 版本讀不到 → **回最後一份 R2 快取**，標 `degraded` / `x-table-cache: stale-fallback` |
+| `/api/bootstrap` | `readMeta` 一掛就 500 | 同上，**降級模式回快取**、`x-d1-rows-read: 0`、不寫邊緣快取 |
+| 前端 `loadCloudData` | `meta.degraded` → 直接放棄、退回純本機 | **繼續走救援路徑**，顯示「雲端今日額度用完，顯示最後同步的資料（唯讀）」 |
+| 前端合併 | 可能拿過期清單去刪本機標籤 | 降級時 **`prune` 一律關閉**（`state.cloudStale`），不會誤刪本機新標籤 |
+
+### 測試（api-integration §5e，10 項）
+
+用假的 `env.DB`（`prepare()` 直接丟出正式環境那句 D1 額度錯誤）驗證：
+
+```
+✅ 額度用完：bootstrap 仍回 200
+✅ 額度用完：商品與標籤都從快取回來 — 1200 / 174
+✅ 額度用完：完全不讀 D1（0 列）
+✅ 額度用完：標籤清單仍可取得 — stale-fallback
+✅ 額度用完：標籤檔案（預覽／下載）仍然拿得到 — 200 / 373,788 bytes
+```
+
+結果：api **112/112**、label-edit 224/224、ui 全部、cloud 全部、filetype 30/30、excel-diff 24/24、match-engine 23/23。

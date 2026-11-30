@@ -57,7 +57,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'replace-1';
+const BUILD = 'resilient-1';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -149,6 +149,15 @@ async function ensureSchema(env) {
   }
 }
 
+/**
+ * D1 免費額度用完（或資料庫暫時不可用）的錯誤判斷。
+ * 這種情況不該讓整個 App 不能用：快取還在，就繼續用快取服務（唯讀）。
+ */
+function isQuotaOrDbError(err) {
+  const msg = String((err && err.message) || err || '');
+  return /exceeded D1|daily row read|daily row write|daily storage|D1_ERROR/i.test(msg);
+}
+
 /*
  * 大表快取（R2）：把「整個商品表 / 標籤表」的查詢結果存成一份 JSON，
  * 用 revision 驗證是否還新鮮。這樣就算邊緣快取失效、換了資料中心，
@@ -158,13 +167,14 @@ async function ensureSchema(env) {
 const PRODUCTS_CACHE_KEY = 'cache/products.json';
 const LABELS_CACHE_KEY = 'cache/labels.json';
 
-async function readTableCache(env, key, expectedRevision) {
+async function readTableCache(env, key, expectedRevision, options = {}) {
   if (!env.LABELS) return null;
   try {
     const object = await env.LABELS.get(key);
     if (!object) return null;
     const parsed = JSON.parse(await object.text());
-    if (String(parsed.revision) !== String(expectedRevision)) return null;
+    // anyRevision：D1 額度用完時無法確認版本，寧可給「最後一份」也不要整個不能用
+    if (!options.anyRevision && String(parsed.revision) !== String(expectedRevision)) return null;
     return Array.isArray(parsed.rows) ? parsed.rows : null;
   } catch (err) {
     console.warn('readTableCache failed', key, String((err && err.message) || err));
@@ -203,8 +213,8 @@ const LABELS_SQL = `SELECT id, filename, name_from_file AS nameFromFile, product
       FROM labels ORDER BY uploaded_at`;
 
 /** 讀商品表：先看 R2 快取，沒有才真的掃 D1（掃完順手寫回快取） */
-async function loadProducts(env, revision, stats) {
-  const cached = await readTableCache(env, PRODUCTS_CACHE_KEY, revision);
+async function loadProducts(env, revision, stats, options = {}) {
+  const cached = await readTableCache(env, PRODUCTS_CACHE_KEY, revision, options);
   if (cached) {
     if (stats) stats.fromCache.push('products');
     return cached;
@@ -217,8 +227,8 @@ async function loadProducts(env, revision, stats) {
 }
 
 /** 讀標籤表：同上 */
-async function loadLabels(env, revision, stats) {
-  const cached = await readTableCache(env, LABELS_CACHE_KEY, revision);
+async function loadLabels(env, revision, stats, options = {}) {
+  const cached = await readTableCache(env, LABELS_CACHE_KEY, revision, options);
   if (cached) {
     if (stats) stats.fromCache.push('labels');
     return cached;
@@ -323,16 +333,24 @@ export async function onRequestGet({ request, env, context }) {
   /* 只取標籤清單：先看 R2 快取（用 labels_revision 驗證），沒有才掃 D1 */
   if (url.pathname.endsWith('/api/labels')) {
     const stats = { rowsRead: 1, fromCache: [] };   // readMeta 本身讀 1 列
-    const meta = await readMeta(env, ['labels_revision']);
-    const labelsRev = String(meta.labels_revision || '0');
-    const labels = await loadLabels(env, labelsRev, stats);
-    return new Response(JSON.stringify({ labels, cloud: true, labelsRevision: labelsRev }), {
+    let labelsRev = '0';
+    let degraded = false;
+    try {
+      const meta = await readMeta(env, ['labels_revision']);
+      labelsRev = String(meta.labels_revision || '0');
+    } catch (err) {
+      if (!isQuotaOrDbError(err)) throw err;
+      degraded = true;   // 額度用完／D1 掛掉：版本不明，但快取可以用
+    }
+    const labels = await loadLabels(env, labelsRev, stats, { anyRevision: degraded });
+    return new Response(JSON.stringify({ labels, cloud: true, degraded, labelsRevision: labelsRev }), {
       headers: {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
-        'x-table-cache': 'revision-verified',
-        'x-d1-rows-read': String(stats.rowsRead),
-        'x-cache-hit': stats.fromCache.join(',') || 'none'
+        'x-table-cache': degraded ? 'stale-fallback' : 'revision-verified',
+        'x-d1-rows-read': String(degraded ? 0 : stats.rowsRead),
+        'x-cache-hit': stats.fromCache.join(',') || 'none',
+        'x-degraded': degraded ? '1' : '0'
       }
     });
   }
@@ -344,10 +362,17 @@ export async function onRequestGet({ request, env, context }) {
     //   同一個 revision 只會真的查一次 D1，其他請求由 Cloudflare 邊緣直接回應
     const requestedRevision = url.searchParams.get('rev');
     const ifNoneMatch = request.headers.get('if-none-match');
-    const meta = await readMeta(env, ['products_revision', 'labels_revision']);
+    let meta = null;
+    let degraded = false;
+    try {
+      meta = await readMeta(env, ['products_revision', 'labels_revision']);
+    } catch (err) {
+      if (!isQuotaOrDbError(err)) throw err;
+      degraded = true;   // 額度用完／D1 掛掉：改由「最後一份快取」服務，App 至少能繼續看
+    }
     const revisionParts = {
-      products: String(meta.products_revision || '0'),
-      labels: String(meta.labels_revision || '0')
+      products: String((meta && meta.products_revision) || '0'),
+      labels: String((meta && meta.labels_revision) || '0')
     };
     let revision = requestedRevision || `${revisionParts.products}.${revisionParts.labels}`;
     const etag = `W/"bootstrap-${revision}"`;
@@ -367,12 +392,24 @@ export async function onRequestGet({ request, env, context }) {
     // 兩張大表都先看 R2 快取：換了資料中心 / 快取過期時，只花 R2 讀取，
     // 不會再掃 22,481 列商品把 D1 每日額度燒掉。
     const stats = { rowsRead: 2, fromCache: [] };   // readMeta 讀 2 列（商品/標籤版本）
-    const products = await loadProducts(env, revisionParts.products, stats);
-    const labels = await loadLabels(env, revisionParts.labels, stats);
+    const products = await loadProducts(env, revisionParts.products, stats, { anyRevision: degraded });
+    const labels = await loadLabels(env, revisionParts.labels, stats, { anyRevision: degraded });
+    if (degraded && (!products.length || !labels.length)) {
+      // 連快取都沒有 → 誠實回報，不要讓前端以為拿到空資料（會被當成「全部刪除」）
+      return json({
+        cloud: true,
+        degraded: true,
+        error: 'D1 今日額度用完，且 R2 快取不存在；請等額度重置或升級方案',
+        products: null,
+        labels: null
+      }, 503);
+    }
     const payload = {
       products,
       labels,
       cloud: true,
+      degraded,
+      stale: degraded,
       version: 2,
       revision,
       productsRevision: revisionParts.products,
@@ -383,12 +420,13 @@ export async function onRequestGet({ request, env, context }) {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'public, max-age=60',
         'x-data-revision': revision,
-        'x-d1-rows-read': String(stats.rowsRead),
+        'x-d1-rows-read': String(degraded ? 0 : stats.rowsRead),
         'x-cache-hit': stats.fromCache.join(',') || 'none',
+        'x-degraded': degraded ? '1' : '0',
         etag
       }
     });
-    if (edgeCache && cacheKey) {
+    if (edgeCache && cacheKey && !degraded) {
       try {
         context.waitUntil(edgeCache.put(cacheKey, response.clone()));
       } catch { /* ignore */ }
@@ -400,8 +438,27 @@ export async function onRequestGet({ request, env, context }) {
     if (!env.LABELS) return json({ error: 'R2 binding LABELS is not configured' }, 503);
     const id = labelIdFromPath(url);
     if (!id) return json({ error: 'Label id is required' }, 400);
-    const row = await env.DB.prepare('SELECT r2_key, filename, mime FROM labels WHERE id = ?').bind(id).first();
-    if (!row) return json({ error: 'Label not found' }, 404);
+    let row = null;
+    let d1Error = null;
+    try {
+      row = await env.DB.prepare('SELECT r2_key, filename, mime FROM labels WHERE id = ?').bind(id).first();
+    } catch (err) {
+      // 額度用完／D1 掛掉 → 還是要能預覽：改從 R2 用 key 前綴找檔案本體
+      d1Error = err;
+    }
+    if (!row || !row.r2_key) {
+      const listed = await env.LABELS.list({ prefix: `labels/${id}.`, limit: 1 }).catch(() => null);
+      const found = listed && listed.objects && listed.objects[0];
+      if (!found) {
+        if (d1Error && !isQuotaOrDbError(d1Error)) throw d1Error;
+        return json({ error: 'Label not found' }, 404);
+      }
+      row = {
+        r2_key: found.key,
+        filename: url.searchParams.get('filename') || found.key.split('/').pop(),
+        mime: ''
+      };
+    }
 
     // ⚠️ 類型一律以「檔名副檔名」為準：
     //    早期 .wdfx 被存成 mime=application/pdf，手機下載會變成 PDF 或打不開，

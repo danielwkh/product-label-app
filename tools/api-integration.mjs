@@ -246,6 +246,53 @@ check('下載拿到的是新檔（.wdfx 類型）', replacedFile.headers.get('co
   replacedFile.headers.get('content-type'));
 await api.onRequestDelete({ request: request('/api/labels/replace-test-1', { method: 'DELETE' }), env });
 
+/* --------------- 5e. D1 額度用完時：靠 R2 快取與 R2 檔案繼續服務（唯讀） --------------- */
+console.log('\n=== 5e. D1 額度用完時仍可讀取（不讓整個 App 掛掉）===');
+// 先正常打一次 bootstrap，確保 R2 快取存在
+const staleWarm = await api.onRequestGet({ request: request('/api/bootstrap'), env, context: { waitUntil() {} } });
+const staleWarmData = await staleWarm.json();
+check('先建立 R2 快取（暖機）', Array.isArray(staleWarmData.products) && Array.isArray(staleWarmData.labels),
+  `${staleWarmData.products && staleWarmData.products.length} / ${staleWarmData.labels && staleWarmData.labels.length}`);
+
+const QUOTA = "D1_ERROR: Your account has exceeded D1's free tier daily row read limit. Upgrade to a paid plan or wait until tomorrow (midnight UTC) to continue.";
+const brokenDb = {
+  prepare() { throw new Error(QUOTA); },
+  batch() { throw new Error(QUOTA); }
+};
+const brokenEnv = { DB: brokenDb, LABELS: r2 };
+
+const staleBootstrap = await api.onRequestGet({ request: request('/api/bootstrap'), env: brokenEnv, context: { waitUntil() {} } });
+const staleData = await staleBootstrap.json();
+check('額度用完：bootstrap 仍回 200', staleBootstrap.status === 200, String(staleBootstrap.status));
+check('額度用完：標記為降級（不是假裝正常）',
+  staleData.degraded === true && staleData.stale === true, JSON.stringify({ d: staleData.degraded, s: staleData.stale }));
+check('額度用完：商品與標籤都從快取回來',
+  staleData.products.length === staleWarmData.products.length && staleData.labels.length === staleWarmData.labels.length,
+  `${staleData.products.length} / ${staleData.labels.length}`);
+check('額度用完：完全不讀 D1（0 列）', staleBootstrap.headers.get('x-d1-rows-read') === '0',
+  staleBootstrap.headers.get('x-d1-rows-read'));
+check('額度用完：回應標記 x-degraded', staleBootstrap.headers.get('x-degraded') === '1',
+  staleBootstrap.headers.get('x-degraded'));
+
+const staleLabels = await api.onRequestGet({ request: request('/api/labels'), env: brokenEnv });
+const staleLabelsData = await staleLabels.json();
+check('額度用完：標籤清單仍可取得', staleLabels.status === 200
+  && Array.isArray(staleLabelsData.labels) && staleLabelsData.labels.length === staleWarmData.labels.length,
+  String(staleLabelsData.labels && staleLabelsData.labels.length));
+check('額度用完：標籤清單標記降級', staleLabelsData.degraded === true
+  && staleLabels.headers.get('x-table-cache') === 'stale-fallback',
+  staleLabels.headers.get('x-table-cache'));
+
+// 預覽／下載：D1 讀不到資料列時，改用 R2 的 key 前綴找檔案
+const firstLabelWithFile = staleWarmData.labels.find(label => label.id === 'replace-file-1') || staleWarmData.labels[0];
+const staleFile = await api.onRequestGet({ request: request(`/api/labels/${firstLabelWithFile.id}/file`), env: brokenEnv });
+const staleBytes = new Uint8Array(await staleFile.arrayBuffer());
+check('額度用完：標籤檔案（預覽／下載）仍然拿得到', staleFile.status === 200 && staleBytes.length > 0,
+  `${staleFile.status} / ${staleBytes.length} bytes`);
+check('額度用完：檔案類型仍正確（不會變成亂碼下載）',
+  /application\/pdf|image\/|application\/octet-stream/.test(staleFile.headers.get('content-type') || ''),
+  staleFile.headers.get('content-type'));
+
 /* 6. 批次同步配對 */
 console.log('\n=== 6. 批次同步 174 筆配對 ===');
 const matchRows = uploaded.map((item, index) => ({
