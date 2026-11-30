@@ -1679,3 +1679,29 @@ GET /api/meta → 200, degraded:true, x-d1-rows-read: 2
 ```
 
 結果：api **119/119**、label-edit 224/224、ui 全部、cloud 全部、filetype 30/30、excel-diff 24/24、match-engine 23/23。
+
+### 36b. 改成「每小時一份彙總」＋背景寫入（`usage-4`）
+
+第一版「一個請求一個 R2 物件」的實測代價：`/api/usage?hours=24` 要讀上千個物件 → 4 秒以上，手機端會以為當掉。
+改成：
+
+- 記憶體累加（每個 isolate 一份）→ 每 **8 次請求或隔 15 秒**才寫一次 R2
+- 寫入 `stats/hours/<YYYY-MM-DDTHH>.json`（每小時一個物件，讀-改-寫）
+- 查詢 `hours=24` 只讀 ≤24 個物件（`Promise.all`）→ 實測 < 1 秒
+- 用 `context.waitUntil` 背景寫，**不拖慢 API 回應**（先前 cache 用 waitUntil 失敗是因為「以為寫了其實沒寫」，這裡事後用 `/api/usage` 驗證得到，實測 15 筆全到）
+- 併發偶爾少算幾筆（診斷夠用），7 天前的自動清掉
+
+另外：`/api/meta` 回 `degraded` 時前端以前直接退回純本機，現在會繼續走救援路徑；狀態列會顯示
+「已連線雲端：22,574 個商品… ※ 今日雲端額度用完，這是『最後同步』的資料（唯讀）」。
+
+### 正式環境實測（額度用完的狀態下，無頭 Chromium 開真站）
+
+```
+cloudStatus: 已連線雲端：22,574 個商品、390 個標籤 ※ 今日雲端額度用完…（唯讀）
+stats: labels 390 / products 22574          ← 以前這裡會是 0，整頁不能用
+/api/usage?hours=2 → 15 筆請求，依端點／小時／UA 彙總
+pageerrors: []                              ← 沒有任何 JS 錯誤
+```
+
+### 測試
+api **123/123**（§5e 10 項、§5e-2 3 項、§5f 8 項）、label-edit 224/224、ui／cloud 全部、filetype 30/30、excel-diff 24/24、match-engine 23/23。

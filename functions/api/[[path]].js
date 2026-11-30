@@ -56,7 +56,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'usage-3';
+const BUILD = 'usage-4';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -189,12 +189,13 @@ async function readMetaSafe(env, keys) {
  * 用量統計（只寫 R2，完全不碰 D1）。
  * 目的：下一次「D1 免費額度又被燒完」時，能直接看到是哪個端點、哪個小時、讀了幾列。
  *
- * 做法：一個請求一個小物件 stats/<YYYY-MM-DDTHH>/<ISO>-<rand>.json（append-only）。
- *   - 不做 read-modify-write ⇒ 不會有併發覆蓋問題，單筆失敗也只掉那一筆
- *   - 成本：1 次 R2 Class A 寫入／請求（免費額度 100 萬次/月）
- * 用 await 而不是 context.waitUntil：這個專案已經吃過「waitUntil 沒真的寫成功」的虧。
+ * 設計（省 R2 操作、也不拖慢使用者）：
+ *   1. 先在記憶體累加（每個 isolate 一份），每 8 次請求或隔 15 秒才寫一次 R2
+ *   2. 寫入的是「每小時一份彙總」stats/hours/<YYYY-MM-DDTHH>.json（讀-改-寫）
+ *      ⇒ 一小時只有 1 個物件，查詢時 24 小時只要讀 24 次，不會像逐筆記錄那樣慢到不能用
+ *   3. 併發時偶爾會少算幾筆（診斷用途，不打緊），但絕不影響主要回應
  */
-const USAGE_PREFIX = 'stats/';
+const USAGE_PREFIX = 'stats/hours/';
 
 function usagePathOf(pathname) {
   // 已知的動作名稱保留原樣，其他才當成 id（否則 /api/products/bulk 會被誤記成 /api/products/:id）
@@ -205,105 +206,163 @@ function usagePathOf(pathname) {
     .join('/');
 }
 
-async function logUsage(env, request, info) {
-  if (!env.LABELS) return;
-  try {
-    const at = new Date();
-    const iso = at.toISOString();
-    const hour = iso.slice(0, 13);
-    const rand = Math.random().toString(36).slice(2, 8);
-    const body = JSON.stringify({
-      t: iso,
-      path: info.path,
-      method: request.method,
-      status: info.status || 0,
-      rowsRead: info.rowsRead || 0,
-      rowsWritten: info.rowsWritten || 0,
-      ms: info.ms || 0,
-      cache: info.cache || '',
-      degraded: info.degraded ? 1 : 0,
-      country: (request.headers.get('cf-ipcountry') || '').slice(0, 4),
-      ua: (request.headers.get('user-agent') || '').slice(0, 70)
-    });
-    await env.LABELS.put(`${USAGE_PREFIX}${hour}/${iso}-${rand}.json`, body, {
-      httpMetadata: { contentType: 'application/json; charset=utf-8' }
-    });
-  } catch (err) {
-    console.warn('logUsage failed', String((err && err.message) || err));
+const usageStates = new WeakMap();
+
+function usageState(env) {
+  let st = usageStates.get(env.LABELS);
+  if (!st) {
+    st = { byPath: new Map(), byUa: new Map(), count: 0, since: Date.now() };
+    usageStates.set(env.LABELS, st);
   }
+  return st;
+}
+
+async function flushUsage(env) {
+  if (!env.LABELS) return;
+  const st = usageState(env);
+  if (!st.count) return;
+  const pending = { paths: [...st.byPath.values()], uas: [...st.byUa.values()] };
+  st.byPath = new Map();
+  st.byUa = new Map();
+  st.count = 0;
+  st.since = Date.now();
+
+  const hours = new Set(pending.paths.map(row => row.hour));
+  for (const hour of hours) {
+    const key = `${USAGE_PREFIX}${hour}.json`;
+    try {
+      const existing = await env.LABELS.get(key);
+      const data = existing
+        ? JSON.parse(await existing.text())
+        : { hour, byPath: [], byUa: [], savedAt: null };
+      const pathIndex = new Map((data.byPath || []).map(row => [row.path, row]));
+      for (const row of pending.paths.filter(r => r.hour === hour)) {
+        const cur = pathIndex.get(row.path) || { path: row.path, requests: 0, rowsRead: 0, rowsWritten: 0, degraded: 0 };
+        cur.requests += row.requests;
+        cur.rowsRead += row.rowsRead;
+        cur.rowsWritten += row.rowsWritten;
+        cur.degraded += row.degraded;
+        pathIndex.set(row.path, cur);
+      }
+      const uaIndex = new Map((data.byUa || []).map(row => [row.ua, row]));
+      for (const row of pending.uas.filter(r => r.hour === hour)) {
+        const cur = uaIndex.get(row.ua) || { ua: row.ua, requests: 0, rowsRead: 0 };
+        cur.requests += row.requests;
+        cur.rowsRead += row.rowsRead;
+        uaIndex.set(row.ua, cur);
+      }
+      const payload = {
+        hour,
+        savedAt: new Date().toISOString(),
+        byPath: [...pathIndex.values()],
+        byUa: [...uaIndex.values()]
+      };
+      await env.LABELS.put(key, JSON.stringify(payload), {
+        httpMetadata: { contentType: 'application/json; charset=utf-8' }
+      });
+    } catch (err) {
+      console.warn('flushUsage failed', hour, String((err && err.message) || err));
+    }
+  }
+}
+
+/** 記錄一次請求（累加在記憶體，滿了才寫 R2） */
+function recordUsage(env, request, info) {
+  if (!env.LABELS) return Promise.resolve();
+  const st = usageState(env);
+  const hour = new Date().toISOString().slice(0, 13);
+  const key = `${hour}|${info.path}`;
+  const row = st.byPath.get(key) || { hour, path: info.path, requests: 0, rowsRead: 0, rowsWritten: 0, degraded: 0 };
+  row.requests += 1;
+  row.rowsRead += info.rowsRead || 0;
+  row.rowsWritten += info.rowsWritten || 0;
+  if (info.degraded) row.degraded += 1;
+  st.byPath.set(key, row);
+
+  const ua = (request.headers.get('user-agent') || '(unknown)').slice(0, 70);
+  const ukey = `${hour}|${ua}`;
+  const u = st.byUa.get(ukey) || { hour, ua, requests: 0, rowsRead: 0 };
+  u.requests += 1;
+  u.rowsRead += info.rowsRead || 0;
+  st.byUa.set(ukey, u);
+
+  st.count += 1;
+  if (st.count >= 8 || Date.now() - st.since >= 15000) return flushUsage(env);
+  return Promise.resolve();
 }
 
 /** 讀回最近 N 小時的用量，彙總成「端點 / 小時 / 來源」三種視角 */
 async function readUsage(env, hours = 24, { keepHours = 168 } = {}) {
   if (!env.LABELS) return { enabled: false };
+  await flushUsage(env);   // 先把這個 isolate 還沒寫出去的量補上
   const nowMs = Date.now();
-  const wanted = [];
+  const wanted = new Set();
   for (let i = 0; i < Math.min(Math.max(hours, 1), 72); i += 1) {
-    wanted.push(new Date(nowMs - i * 3600 * 1000).toISOString().slice(0, 13));
+    wanted.add(new Date(nowMs - i * 3600 * 1000).toISOString().slice(0, 13));
   }
   const totals = { requests: 0, rowsRead: 0, rowsWritten: 0, degraded: 0 };
   const byPath = new Map();
   const byHour = new Map();
   const byUa = new Map();
-  let scanned = 0;
-  for (const hour of wanted) {
-    let cursor;
-    let listed;
-    do {
-      listed = await env.LABELS.list({ prefix: `${USAGE_PREFIX}${hour}/`, limit: 500, ...(cursor ? { cursor } : {}) });
-      for (const item of listed.objects || []) {
-        if (scanned >= 4000) break;
-        scanned += 1;
-        try {
-          const obj = await env.LABELS.get(item.key);
-          if (!obj) continue;
-          const row = JSON.parse(await obj.text());
-          const path = row.path || '?';
-          totals.requests += 1;
-          totals.rowsRead += row.rowsRead || 0;
-          totals.rowsWritten += row.rowsWritten || 0;
-          if (row.degraded) totals.degraded += 1;
-          const p = byPath.get(path) || { path, requests: 0, rowsRead: 0, rowsWritten: 0 };
-          p.requests += 1; p.rowsRead += row.rowsRead || 0; p.rowsWritten += row.rowsWritten || 0;
-          byPath.set(path, p);
-          const h = byHour.get(hour) || { hour, requests: 0, rowsRead: 0, rowsWritten: 0 };
-          h.requests += 1; h.rowsRead += row.rowsRead || 0; h.rowsWritten += row.rowsWritten || 0;
-          byHour.set(hour, h);
-          const ua = row.ua || '(unknown)';
-          const u = byUa.get(ua) || { ua, requests: 0, rowsRead: 0 };
-          u.requests += 1; u.rowsRead += row.rowsRead || 0;
-          byUa.set(ua, u);
-        } catch { /* 壞掉的單筆略過 */ }
-      }
-      cursor = listed.truncated ? listed.cursor : undefined;
-    } while (cursor && scanned < 4000);
+
+  const listed = await env.LABELS.list({ prefix: USAGE_PREFIX, limit: 1000 }).catch(() => null);
+  const keys = ((listed && listed.objects) || [])
+    .map(item => item.key)
+    .filter(key => wanted.has(key.slice(USAGE_PREFIX.length, USAGE_PREFIX.length + 13)));
+
+  const docs = await Promise.all(keys.map(async key => {
+    try {
+      const object = await env.LABELS.get(key);
+      return object ? JSON.parse(await object.text()) : null;
+    } catch { return null; }
+  }));
+
+  for (const doc of docs) {
+    if (!doc) continue;
+    const hour = doc.hour;
+    const h = byHour.get(hour) || { hour, requests: 0, rowsRead: 0, rowsWritten: 0 };
+    for (const row of doc.byPath || []) {
+      totals.requests += row.requests || 0;
+      totals.rowsRead += row.rowsRead || 0;
+      totals.rowsWritten += row.rowsWritten || 0;
+      totals.degraded += row.degraded || 0;
+      const p = byPath.get(row.path) || { path: row.path, requests: 0, rowsRead: 0, rowsWritten: 0, degraded: 0 };
+      p.requests += row.requests || 0;
+      p.rowsRead += row.rowsRead || 0;
+      p.rowsWritten += row.rowsWritten || 0;
+      p.degraded += row.degraded || 0;
+      byPath.set(row.path, p);
+      h.requests += row.requests || 0;
+      h.rowsRead += row.rowsRead || 0;
+      h.rowsWritten += row.rowsWritten || 0;
+    }
+    byHour.set(hour, h);
+    for (const row of doc.byUa || []) {
+      const u = byUa.get(row.ua) || { ua: row.ua, requests: 0, rowsRead: 0 };
+      u.requests += row.requests || 0;
+      u.rowsRead += row.rowsRead || 0;
+      byUa.set(row.ua, u);
+    }
   }
 
-  // 順手清掉舊統計（避免 R2 一直長大）：只刪超過 keepHours 的整個小時資料夾
+  // 順手清掉舊統計（避免 R2 一直長大）
   try {
     const cutoff = new Date(nowMs - keepHours * 3600 * 1000).toISOString().slice(0, 13);
-    const old = await env.LABELS.list({ prefix: USAGE_PREFIX, limit: 1000 });
-    const staleHours = new Set();
-    for (const item of old.objects || []) {
-      const hour = item.key.slice(USAGE_PREFIX.length, USAGE_PREFIX.length + 13);
-      if (hour && hour < cutoff) staleHours.add(hour);
-    }
     let pruned = 0;
-    for (const hour of [...staleHours].slice(0, 6)) {
-      const bucket = await env.LABELS.list({ prefix: `${USAGE_PREFIX}${hour}/`, limit: 1000 });
-      for (const item of bucket.objects || []) {
-        if (pruned >= 300) break;
+    for (const item of (listed && listed.objects) || []) {
+      const hour = item.key.slice(USAGE_PREFIX.length, USAGE_PREFIX.length + 13);
+      if (hour && hour < cutoff && pruned < 300) {
         await env.LABELS.delete(item.key).catch(() => {});
         pruned += 1;
       }
     }
   } catch { /* 清理失敗不影響統計 */ }
 
-  const sortByRead = list => list.sort((a, b) => b.rowsRead - a.rowsRead);
+  const sortByRead = list => list.sort((a, b) => b.rowsRead - a.rowsRead || b.requests - a.requests);
   return {
     enabled: true,
     hours,
-    scannedObjects: scanned,
+    scannedObjects: keys.length,
     totals,
     byPath: sortByRead([...byPath.values()]),
     byHour: [...byHour.values()].sort((a, b) => (a.hour < b.hour ? 1 : -1)),
@@ -677,7 +736,7 @@ function wrapWithUsage(handler) {
     const response = await handler(ctx);
     try {
       const url = new URL(ctx.request.url);
-      const job = logUsage(ctx.env, ctx.request, {
+      const job = recordUsage(ctx.env, ctx.request, {
         path: usagePathOf(url.pathname),
         status: response.status,
         rowsRead: Number(response.headers.get('x-d1-rows-read') || 0),

@@ -791,7 +791,9 @@ async function loadCloudData() {
         matcher.setProducts(state.products);
         matcher.setManualLabelIds(manualLabelIdSet());
         showStatus('cloudStatus', `已連線雲端：${state.products.length.toLocaleString()} 個商品（本機快取）、${Object.keys(state.labels).length} 個標籤`
-          + `${labelsChanged ? '（已更新）' : ''}`);
+          + `${labelsChanged ? '（已更新）' : ''}`
+          + (state.cloudStale ? '　※ 今日雲端額度用完，這是「最後同步」的資料（唯讀），可正常瀏覽／預覽，改動會先存在本機' : ''),
+          state.cloudStale ? 'warn' : undefined);
         await flushTombstones();
         relinkProductsFromLabels();
         // 新版第一次連線：做一次完整對帳（把舊版沒送出成功的改名／配對補上），之後就只送有改動的

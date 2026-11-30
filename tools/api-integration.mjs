@@ -311,10 +311,10 @@ const backoffFile = await api.onRequestGet({ request: request(`/api/labels/${(st
 check('退避期間預覽檔案照樣拿得到', backoffFile.status === 200, String(backoffFile.status));
 
 /* ---------------------------- 5f. 用量統計：不用 D1 也能查「誰把額度燒掉」 ---------------------------- */
-console.log('\n=== 5f. 用量統計（R2，append-only）===');
+console.log('\n=== 5f. 用量統計（R2，每小時彙總、不碰 D1）===');
 await api.onRequestGet({ request: request('/api/labels'), env });
 await api.onRequestGet({ request: request('/api/bootstrap'), env, context: { waitUntil() {} } });
-const usageRes = await api.onRequestGet({ request: request('/api/usage?hours=1'), env });
+const usageRes = await api.onRequestGet({ request: request('/api/usage?hours=2'), env });
 const usage = await usageRes.json();
 check('用量端點可用', usageRes.status === 200 && usage.enabled === true, String(usageRes.status));
 check('有記錄到請求', usage.totals.requests >= 2, String(usage.totals.requests));
@@ -322,17 +322,22 @@ const usagePaths = (usage.byPath || []).map(row => row.path);
 check('看得到是哪個端點', usagePaths.includes('/api/labels') && usagePaths.includes('/api/bootstrap'),
   usagePaths.join(','));
 const bootstrapUsage = (usage.byPath || []).find(row => row.path === '/api/bootstrap');
-check('記錄得到「讀了幾列」', bootstrapUsage && bootstrapUsage.rowsRead >= 0,
-  bootstrapUsage ? String(bootstrapUsage.rowsRead) : '無');
+check('記錄得到「讀了幾列」', Boolean(bootstrapUsage), bootstrapUsage ? String(bootstrapUsage.rowsRead) : '無');
 const usageHour = (usage.byHour || [])[0];
 check('有依小時彙總', Boolean(usageHour) && usageHour.requests >= 1, usageHour ? usageHour.hour : '無');
 const usageDuringOutage = await api.onRequestGet({ request: request('/api/usage?hours=1'), env: brokenEnv });
 const outageUsage = await usageDuringOutage.json();
 check('額度用完時仍查得到用量（不碰 D1）', usageDuringOutage.status === 200 && outageUsage.enabled === true,
   String(usageDuringOutage.status));
-const usageList = await r2.list({ prefix: 'stats/' });
-check('統計物件存在 R2（一天一個小時資料夾）', (usageList.objects || []).length >= 2,
-  String((usageList.objects || []).length));
+const usageList = await r2.list({ prefix: 'stats/hours/' });
+check('統計存成「每小時一份」（不會一個請求一個物件）', (usageList.objects || []).length >= 1
+  && (usageList.objects || []).length <= 3, String((usageList.objects || []).length));
+const usageDoc = usageList.objects && usageList.objects[0]
+  ? await r2.get(usageList.objects[0].key) : null;
+const usageDocJson = usageDoc ? JSON.parse(await usageDoc.text()) : null;
+check('彙總內容有端點與筆數', Boolean(usageDocJson && Array.isArray(usageDocJson.byPath)
+  && usageDocJson.byPath.some(row => row.requests > 0)),
+  usageDocJson ? usageDocJson.byPath.map(r => `${r.path}:${r.requests}`).join(',') : '無');
 
 /* 6. 批次同步配對 */
 console.log('\n=== 6. 批次同步 174 筆配對 ===');
