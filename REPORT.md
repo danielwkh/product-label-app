@@ -1466,3 +1466,28 @@ match-engine 23/23、excel-diff 24/24、cloud 全部。`sw-v6.js` → `v23`。
 SQLite 筆數正確；manifest 正確；**用快照啟動自架版後商品／標籤／`.wdfx` 類型／檔案全部一致**。
 
 `server/smoke.mjs` 18/18 仍綠。部署說明寫進 `server/README.md` 第五節（含 fnOS crontab 與還原步驟）。
+
+---
+
+## 31. 額度重置後的實測：每次開頁只讀 2 列（已驗證）
+
+`/api/meta`、`/api/labels`、`/api/bootstrap` 現在都會回報實際的 D1 讀取列數
+（`x-d1-rows-read`、`x-cache-hit`），額度問題可以直接量測，不用猜。
+
+正式站實測（2026-11-30 00:26 UTC / 香港 08:26，額度重置後）：
+
+| 端點 | 回應標頭 | 說明 |
+| --- | --- | --- |
+| `/api/meta` | `x-d1-rows-read: 2` | 版本檢查（每次開頁必經） |
+| `/api/labels` | `x-cache-hit: labels` · `x-d1-rows-read: 1` | 標籤清單走 R2 快取 |
+| `/api/bootstrap` | `x-cache-hit: products,labels` · `x-d1-rows-read: 2` | 22,574 商品 + 390 標籤，**只讀 2 列**（1.68s → 0.73s） |
+
+`/api/health` 也確認快取正常：`products: exists=true, revision=548, rows=22574, match=true`。
+
+**換算**：5,000,000 ÷ 2 = **250 萬次開頁/天**（修好前是 221 次）。
+
+**測試**：`api-integration` **93/93**（新增：暖機後只讀 2 列、快取失效時如實回報 1,203 列、重建後回到 2 列）。
+其餘：label-edit 186/186、ui 全部、filetype 30/30、cloud 全部、excel-diff 24/24、match-engine 23/23。
+
+**剩下要注意的只有「寫入」**：一天 10 萬列，匯入一份 22,574 筆的 Excel 約 22,574 列寫入 →
+**一天別匯入超過 3 次**（平常重複匯入同一份檔案，diff 匯入不會重寫沒變的資料）。
