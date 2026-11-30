@@ -293,6 +293,23 @@ check('額度用完：檔案類型仍正確（不會變成亂碼下載）',
   /application\/pdf|image\/|application\/octet-stream/.test(staleFile.headers.get('content-type') || ''),
   staleFile.headers.get('content-type'));
 
+/* --------------- 5e-2. 額度用完後 60 秒不要一直重打 D1（每次白等 0.5 秒） --------------- */
+console.log('\n=== 5e-2. 額度用完後的退避（不重複等 D1 失敗）===');
+let brokenCalls = 0;
+const countingBrokenDb = {
+  prepare() { brokenCalls += 1; throw new Error(QUOTA); },
+  batch() { brokenCalls += 1; throw new Error(QUOTA); }
+};
+const countingBrokenEnv = { DB: countingBrokenDb, LABELS: r2 };
+const firstStale = await api.onRequestGet({ request: request('/api/labels'), env: countingBrokenEnv });
+check('第一次額度錯誤 → 降級回應', firstStale.status === 200, String(firstStale.status));
+const callsAfterFirst = brokenCalls;
+const secondStale = await api.onRequestGet({ request: request('/api/labels'), env: countingBrokenEnv });
+check('第二次不再打 D1（省下每次約 0.5 秒）', brokenCalls === callsAfterFirst && secondStale.status === 200,
+  `${callsAfterFirst} → ${brokenCalls}`);
+const backoffFile = await api.onRequestGet({ request: request(`/api/labels/${(staleWarmData.labels[0] || {}).id}/file`), env: countingBrokenEnv });
+check('退避期間預覽檔案照樣拿得到', backoffFile.status === 200, String(backoffFile.status));
+
 /* ---------------------------- 5f. 用量統計：不用 D1 也能查「誰把額度燒掉」 ---------------------------- */
 console.log('\n=== 5f. 用量統計（R2，append-only）===');
 await api.onRequestGet({ request: request('/api/labels'), env });

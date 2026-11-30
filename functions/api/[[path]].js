@@ -56,7 +56,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'usage-1';
+const BUILD = 'usage-2';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -155,6 +155,34 @@ async function ensureSchema(env) {
 function isQuotaOrDbError(err) {
   const msg = String((err && err.message) || err || '');
   return /exceeded D1|daily row read|daily row write|daily storage|D1_ERROR/i.test(msg);
+}
+
+/**
+ * 額度用完後，60 秒內不要再打 D1：
+ * 每次失敗的 D1 往返要 0.5 秒左右，額度用完的那天每個請求都會被拖慢，
+ * 而且再試也不會成功。用 WeakMap 綁在「這個 DB binding」上（測試可以各自獨立）。
+ */
+const QUOTA_BACKOFF_MS = 60 * 1000;
+const quotaTrips = new WeakMap();
+
+function quotaTripped(env) {
+  const at = env && env.DB ? quotaTrips.get(env.DB) : 0;
+  return Boolean(at) && Date.now() - at < QUOTA_BACKOFF_MS;
+}
+
+function tripQuota(env, err) {
+  if (env && env.DB && isQuotaOrDbError(err)) quotaTrips.set(env.DB, Date.now());
+}
+
+/** readMeta 的安全版：額度剛用完就直接走降級，不再等 D1 失敗 */
+async function readMetaSafe(env, keys) {
+  if (quotaTripped(env)) return { meta: null, error: new Error('D1_ERROR: daily row read limit (backoff)') };
+  try {
+    return { meta: await readMeta(env, keys), error: null };
+  } catch (err) {
+    tripQuota(env, err);
+    return { meta: null, error: err };
+  }
 }
 
 /**
@@ -460,12 +488,12 @@ async function handleGet({ request, env, context }) {
     const stats = { rowsRead: 1, fromCache: [] };   // readMeta 本身讀 1 列
     let labelsRev = '0';
     let degraded = false;
-    try {
-      const meta = await readMeta(env, ['labels_revision']);
-      labelsRev = String(meta.labels_revision || '0');
-    } catch (err) {
-      if (!isQuotaOrDbError(err)) throw err;
+    const labelMeta = await readMetaSafe(env, ['labels_revision']);
+    if (labelMeta.error) {
+      if (!isQuotaOrDbError(labelMeta.error)) throw labelMeta.error;
       degraded = true;   // 額度用完／D1 掛掉：版本不明，但快取可以用
+    } else {
+      labelsRev = String(labelMeta.meta.labels_revision || '0');
     }
     const labels = await loadLabels(env, labelsRev, stats, { anyRevision: degraded });
     return new Response(JSON.stringify({ labels, cloud: true, degraded, labelsRevision: labelsRev }), {
@@ -489,11 +517,12 @@ async function handleGet({ request, env, context }) {
     const ifNoneMatch = request.headers.get('if-none-match');
     let meta = null;
     let degraded = false;
-    try {
-      meta = await readMeta(env, ['products_revision', 'labels_revision']);
-    } catch (err) {
-      if (!isQuotaOrDbError(err)) throw err;
+    const bootMeta = await readMetaSafe(env, ['products_revision', 'labels_revision']);
+    if (bootMeta.error) {
+      if (!isQuotaOrDbError(bootMeta.error)) throw bootMeta.error;
       degraded = true;   // 額度用完／D1 掛掉：改由「最後一份快取」服務，App 至少能繼續看
+    } else {
+      meta = bootMeta.meta;
     }
     const revisionParts = {
       products: String((meta && meta.products_revision) || '0'),
@@ -565,11 +594,16 @@ async function handleGet({ request, env, context }) {
     if (!id) return json({ error: 'Label id is required' }, 400);
     let row = null;
     let d1Error = null;
-    try {
-      row = await env.DB.prepare('SELECT r2_key, filename, mime FROM labels WHERE id = ?').bind(id).first();
-    } catch (err) {
-      // 額度用完／D1 掛掉 → 還是要能預覽：改從 R2 用 key 前綴找檔案本體
-      d1Error = err;
+    if (!quotaTripped(env)) {
+      try {
+        row = await env.DB.prepare('SELECT r2_key, filename, mime FROM labels WHERE id = ?').bind(id).first();
+      } catch (err) {
+        // 額度用完／D1 掛掉 → 還是要能預覽：改從 R2 用 key 前綴找檔案本體
+        tripQuota(env, err);
+        d1Error = err;
+      }
+    } else {
+      d1Error = new Error('D1_ERROR: quota exhausted (backoff)');
     }
     if (!row || !row.r2_key) {
       const listed = await env.LABELS.list({ prefix: `labels/${id}.`, limit: 1 }).catch(() => null);
