@@ -16,6 +16,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { indexedDB, IDBKeyRange } from 'fake-indexeddb';
+// jsdom 的 File/Blob 沒有 arrayBuffer()（contentHash 需要），測試改用 Node 內建的 File
+const NodeFile = globalThis.File;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
@@ -912,6 +914,98 @@ state.selectedLabelIds.clear();
 state.labels = savedLabels2;
 state.products = savedProducts2;
 state.selectedLabelIds.clear();
+
+/* ------------------------------- 19. A 案：上傳新檔案「取代」同一個標籤 */
+console.log('\n=== 19. 取代檔案（同一個標籤換內容，不多出一筆）===');
+const cryptoMod = await import('node:crypto');
+if (!globalThis.crypto) globalThis.crypto = cryptoMod.webcrypto;
+if (!window.crypto || !window.crypto.subtle) {
+  Object.defineProperty(window, 'crypto', { value: cryptoMod.webcrypto, configurable: true });
+}
+
+const replaceApp = window.app;
+const labelCountBefore = Object.keys(state.labels).length;
+state.labels = {
+  'keep-me': {
+    id: 'keep-me', filename: '舊檔名.pdf', nameFromFile: '我改過的名字', hash: 'hash-old',
+    size: 4, ext: 'pdf', kind: 'pdf', mime: 'application/pdf',
+    productId: 1, matchedProductName: '達利園瑞士卷 草莓味 240g', matchSource: 'manual',
+    matchConfidence: 'high', uploaded: true, remote: true, hasLocalBlob: true
+  }
+};
+await window.app.db.putBlob('hash-old', new Blob([new Uint8Array([1, 2, 3, 4])]), {});
+await window.app.db.putLabel(state.labels['keep-me']);
+
+const newFile = new NodeFile([new Uint8Array([9, 8, 7, 6, 5])], '新檔名.wdfx', { type: 'application/octet-stream' });
+const replaceResult = await replaceApp.replaceLabelFile('keep-me', newFile);
+const replaced = state.labels['keep-me'];
+
+check('取代成功', replaceResult.ok === true, JSON.stringify(replaceResult).slice(0, 80));
+check('標籤 id 沒有變（不會多出一筆）', Boolean(replaced) && Object.keys(state.labels).length === 1,
+  `${Object.keys(state.labels).length} 筆`);
+check('檔名換成新檔', replaced.filename === '新檔名.wdfx', replaced.filename);
+check('指紋與大小換成新的', replaced.hash !== 'hash-old' && replaced.size === 5, `${replaced.hash.slice(0, 8)} / ${replaced.size}`);
+check('類型換成 .wdfx（不是 PDF）', replaced.mime === 'application/octet-stream' && replaced.ext === 'wdfx',
+  `${replaced.mime} / ${replaced.ext}`);
+check('使用者改過的名稱有保留', replaced.nameFromFile === '我改過的名字', replaced.nameFromFile);
+check('配對關係有保留', replaced.productId === 1 && replaced.matchSource === 'manual',
+  `${replaced.productId} / ${replaced.matchSource}`);
+const newBlob = await window.app.db.getBlobRecord(replaced.hash).catch(() => null);
+check('本機已存新的檔案內容', Boolean(newBlob), newBlob ? 'ok' : '缺少');
+const oldBlob = await window.app.db.getBlobRecord('hash-old').catch(() => null);
+check('舊的檔案內容已清掉（不佔空間）', !oldBlob, oldBlob ? '還在' : '已清除');
+
+const sameFile = new NodeFile([new Uint8Array([9, 8, 7, 6, 5])], '新檔名.wdfx', { type: 'application/octet-stream' });
+const unchanged = await replaceApp.replaceLabelFile('keep-me', sameFile);
+check('內容與檔名都一樣時不會白做一次', unchanged.ok === false && unchanged.reason === 'unchanged', JSON.stringify(unchanged));
+check('取代後總數不變（沒有產生重複）', Object.keys(state.labels).length === 1, String(Object.keys(state.labels).length));
+void labelCountBefore;
+
+/* --------------------------------- 20. B 案：上傳同名檔案時詢問要不要取代 */
+console.log('\n=== 20. 同名檔案上傳：詢問取代或並存 ===');
+state.labels = {
+  'apple-old': {
+    id: 'apple-old', filename: '蘋果_標籤_7x4cm.wdfx', nameFromFile: '蘋果 標籤', hash: 'applehash-old',
+    size: 100, ext: 'wdfx', kind: 'wdfx', mime: 'application/octet-stream',
+    productId: 7, matchedProductName: '富士蘋果 一箱', matchSource: 'manual', matchConfidence: 'high',
+    uploaded: true, remote: true
+  }
+};
+
+const sameNameIncoming = [new NodeFile([new Uint8Array([7, 7, 7, 7, 7, 7])], '蘋果_標籤_7x4cm.wdfx',
+  { type: 'application/octet-stream' })];
+const nameConflicts = await replaceApp.findSameNameConflicts(sameNameIncoming);
+check('偵測到「同名但內容不同」', nameConflicts.length === 1, `${nameConflicts.length}`);
+check('同名的既有標籤被找出來', nameConflicts[0].existing.some(label => label.id === 'apple-old'),
+  nameConflicts[0].existing.map(label => label.id).join(','));
+
+// 完全相同的檔案（同內容 + 同檔名）→ 不該問，交給原本的去重邏輯
+const identicalNameFile = new NodeFile([new Uint8Array([3, 3, 3])], '一模一樣.wdfx');
+const identicalNameHash = await replaceApp.contentHash(identicalNameFile);
+state.labels['same-bytes'] = {
+  id: replaceApp.makeLabelId(identicalNameHash, '一模一樣.wdfx'),
+  filename: '一模一樣.wdfx', hash: identicalNameHash,
+  uploaded: true, remote: true, ext: 'wdfx', mime: 'application/octet-stream'
+};
+const noNameConflict = await replaceApp.findSameNameConflicts([identicalNameFile]);
+check('完全相同的檔案不會被當成衝突（交給既有去重）', noNameConflict.length === 0, `${noNameConflict.length}`);
+
+// 選「取代」：舊標籤先用掉，配對暫存
+const replacedOldIds = await replaceApp.replaceConflictsWithNewFiles(nameConflicts);
+check('取代時會移除舊標籤', replacedOldIds === 1 && !state.labels['apple-old'], String(replacedOldIds));
+
+// 模擬新檔上傳完成（pipeline 會建立新 id）
+const replaceNewId = nameConflicts[0].newId;
+state.labels[replaceNewId] = {
+  id: replaceNewId, filename: '蘋果_標籤_7x4cm.wdfx', nameFromFile: '蘋果 標籤', hash: nameConflicts[0].hash,
+  size: 6, ext: 'wdfx', kind: 'wdfx', mime: 'application/octet-stream', uploaded: true, remote: true
+};
+const carriedMatchCount = await replaceApp.applyPendingReplaceMatches();
+const carriedMatchLabel = state.labels[replaceNewId];
+check('新檔自動接回舊標籤的配對', carriedMatchCount === 1 && carriedMatchLabel.productId === 7
+  && carriedMatchLabel.matchSource === 'manual', `${carriedMatchCount} / ${carriedMatchLabel.productId} / ${carriedMatchLabel.matchSource}`);
+check('新檔有記錄配對到的商品名稱', carriedMatchLabel.matchedProductName === '富士蘋果 一箱', carriedMatchLabel.matchedProductName);
+check('配對套用後暫存清空（不會重複套）', (await replaceApp.applyPendingReplaceMatches()) === 0);
 
 /* --------------------------------------------------------- 結果 */
 const failed = results.filter(r => !r.ok);

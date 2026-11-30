@@ -26,7 +26,7 @@ import {
   sizeConflict
 } from './core/text.js';
 import { createJobsView, formatBytes } from './ui/jobs-view.js';
-import { labelKind, extFromName, stripExtension } from './core/filetype.js';
+import { labelKind, extFromName, stripExtension, sniffFile } from './core/filetype.js';
 
 const $ = id => document.getElementById(id);
 const api = createApi({ base: './api/' });
@@ -324,6 +324,94 @@ pipeline.initUploadQueue(createTaskQueue);
 let pdfIntakeRunning = false;
 let cloudReady = null;
 
+/* --------------------------------------------------- B：同名檔案要不要取代 */
+
+// 這次上傳中「同名但內容不同」→ 若使用者選「取代」，舊標籤的配對先暫存在這裡，等新檔處理完再套上
+const pendingReplaceMatch = new Map();
+
+/** 找出「檔名與既有標籤相同、但內容不同」的檔案（完全相同的檔案交給既有去重邏輯） */
+async function findSameNameConflicts(files) {
+  // 比對「原始檔名」（不是顯示名稱）：使用者可能改過顯示名稱，
+  // 但同一個檔名代表「同一張標籤的另一個版本」。
+  const fileKeyOf = name => stripExtension(String(name || ''))
+    .toLowerCase().replace(/[^0-9a-z\u3400-\u9fff]+/g, '');
+  const byName = new Map();
+  for (const label of Object.values(state.labels)) {
+    const key = fileKeyOf(label.filename || label.nameFromFile || '');
+    if (!key) continue;
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(label);
+  }
+  const conflicts = [];
+  for (const file of files) {
+    const key = fileKeyOf(file.name);
+    const existing = byName.get(key);
+    if (!existing || !existing.length) continue;
+    const hash = await contentHash(file);
+    const newId = makeLabelId(hash, file.name);
+    const others = existing.filter(label => label.id !== newId);
+    if (others.length) conflicts.push({ file, hash, newId, existing: others });
+  }
+  return conflicts;
+}
+
+/** 使用者選「取代」：先把舊標籤的配對記下來，再刪掉舊標籤（含雲端） */
+async function replaceConflictsWithNewFiles(conflicts) {
+  const ids = [];
+  for (const conflict of conflicts) {
+    const best = conflict.existing.find(label => label.matchSource === 'manual')
+      || conflict.existing.find(label => label.matchedProductName)
+      || null;
+    if (best) {
+      pendingReplaceMatch.set(conflict.newId, {
+        productId: best.productId ?? null,
+        matchedProductName: best.matchedProductName || null,
+        matchSource: best.matchSource || null,
+        matchScore: best.matchScore ?? null,
+        matchConfidence: best.matchConfidence || null,
+        matchGap: best.matchGap ?? null,
+        matchWhy: best.matchWhy || null,
+        nameFromFile: best.nameFromFile || null
+      });
+    }
+    for (const label of conflict.existing) ids.push(label.id);
+  }
+  const unique = [...new Set(ids)];
+  if (unique.length) await deleteLabels(unique);
+  return unique.length;
+}
+
+/** 新檔處理完後，把暫存的配對套到新標籤上（配對不用重做） */
+async function applyPendingReplaceMatches() {
+  if (!pendingReplaceMatch.size) return 0;
+  let applied = 0;
+  const changed = [];
+  for (const [newId, match] of [...pendingReplaceMatch.entries()]) {
+    const label = state.labels[newId];
+    if (!label) continue;   // 這次沒成功（例如重複略過或失敗）→ 留著下次再套
+    label.productId = match.productId ?? null;
+    label.matchedProductName = match.matchedProductName || null;
+    label.matchSource = match.matchSource || null;
+    label.matchScore = match.matchScore ?? null;
+    label.matchConfidence = match.matchConfidence || null;
+    label.matchGap = match.matchGap ?? null;
+    label.matchWhy = match.matchWhy || null;
+    if (!label.nameFromFile && match.nameFromFile) label.nameFromFile = match.nameFromFile;
+    label.updatedAt = nowISO();
+    try { await db.putLabel(label); } catch (err) { console.warn('[replace] 新標籤儲存失敗', err); }
+    pendingReplaceMatch.delete(newId);
+    changed.push(newId);
+    applied += 1;
+  }
+  if (applied) {
+    try { await markLabelDirty(changed); } catch { /* ignore */ }
+    try { await syncMatchMetadata(); } catch { /* 失敗會留在待上傳 */ }
+    updateStats();
+    renderMatchList();
+  }
+  return applied;
+}
+
 async function handlePdfSelection(fileList) {
   // 不再用副檔名過濾（.wdfx 等 PDF 改名的檔案要能進來）；
   // 只排除空檔案，真正格式由 pipeline 讀檔頭判斷。
@@ -346,6 +434,27 @@ async function handlePdfSelection(fileList) {
       jobsView.reset();
     }
   }
+  // 0. 同名但內容不同 → 問「取代」還是「並存」
+  let replaceMode = false;
+  try {
+    const conflicts = await findSameNameConflicts(files);
+    if (conflicts.length) {
+      const preview = conflicts.slice(0, 4).map(item => `・${item.file.name}`).join('\n');
+      const more = conflicts.length > 4 ? `\n…還有 ${conflicts.length - 4} 個` : '';
+      replaceMode = confirm(`有 ${conflicts.length} 個檔案的名稱與既有標籤相同，但內容不同：\n${preview}${more}\n\n`
+        + '按「確定」＝ 用新檔取代舊標籤（保留原本的配對與名稱）\n'
+        + '按「取消」＝ 兩筆都保留（舊標籤不會被動到）');
+      if (replaceMode) {
+        const removedCount = await replaceConflictsWithNewFiles(conflicts);
+        toast(`已移除 ${removedCount} 個舊標籤，新檔處理完會自動接回配對`);
+      }
+    }
+  } catch (err) {
+    console.warn('[intake] 同名檢查失敗，照原本流程處理', err);
+    replaceMode = false;
+  }
+  void replaceMode;
+
   // 1. 立即顯示總數（不等任何 I/O）
   const before = pipeline.summary();
   const { added } = await pipeline.intake(files);
@@ -356,6 +465,10 @@ async function handlePdfSelection(fileList) {
 
   if (pdfIntakeRunning) {
     toast('已加入佇列，會接續處理');
+    pipeline.waitUploads()
+      .then(() => refreshStateFromPipeline())
+      .then(() => applyPendingReplaceMatches())
+      .catch(() => {});
     return;
   }
   pdfIntakeRunning = true;
@@ -382,6 +495,9 @@ async function handlePdfSelection(fileList) {
     await refreshStateFromPipeline();
     await markLabelDirty(current.map(j => j.labelId).filter(Boolean));
     if (state.cloudEnabled) await syncMatchMetadata();
+    // 同名取代：把舊標籤的配對接回新檔
+    const carried = await applyPendingReplaceMatches();
+    if (carried) toast(`已把 ${carried} 筆原本的配對接回新上傳的檔案`);
   } catch (err) {
     console.error(err);
     showStatus('pdfStatus', `處理過程發生錯誤：${err.message}`, 'error');
@@ -1425,6 +1541,75 @@ async function renameLabel(id, rawName) {
   renderMatchList();
   toast(`已更新標籤名稱${cloudNote}`);
   return true;
+}
+
+/**
+ * 用新檔案「取代」某個已上傳的標籤（A 案）：
+ *   - 標籤 id、顯示名稱（你可能改過）、配對關係 全部保留
+ *   - 只換檔案本體、原始檔名、指紋、大小、類型
+ *   - 舊的 R2 檔案由伺服器刪掉，不會留下孤兒檔
+ * 這樣「改了名再上傳」不會多出一筆，也就不用去刪舊的。
+ */
+async function replaceLabelFile(id, file) {
+  const label = state.labels[id];
+  if (!label || !file) return { ok: false, reason: 'missing' };
+
+  const hash = await contentHash(file);
+  const sameName = (file.name || '') === (label.filename || '');
+  if (hash === label.hash && sameName) {
+    toast('檔案內容與檔名都完全相同，不需要取代');
+    return { ok: false, reason: 'unchanged' };
+  }
+
+  const info = await sniffFile(file);
+  const oldHash = label.hash || null;
+  const oldName = label.filename || '';
+
+  label.filename = file.name || label.filename;
+  label.hash = hash;
+  label.size = file.size || 0;
+  label.kind = info.kind;
+  label.mime = info.mime;
+  label.ext = info.ext;
+  if (!label.nameFromFile) label.nameFromFile = stripExtension(label.filename);
+  label.updatedAt = nowISO();
+
+  try {
+    await db.putBlob(hash, file, { name: file.name || '', ext: info.ext, mime: info.mime });
+  } catch (err) {
+    console.warn('[replace] 本機檔案儲存失敗', err);
+  }
+  if (oldHash && oldHash !== hash) {
+    const stillUsed = Object.values(state.labels).some(other => other.id !== id && other.hash === oldHash);
+    if (!stillUsed) {
+      try { await db.deleteBlob(oldHash); } catch (err) { console.warn('[replace] 舊檔案清理失敗', err); }
+    }
+  }
+  try { await db.putLabel(label); } catch (err) { console.warn('[replace] 本機記錄更新失敗', err); }
+
+  let cloudOk = true;
+  if (state.cloudEnabled) {
+    try {
+      await api.uploadLabel(label, file);
+      label.uploaded = true;
+      label.remote = true;
+      await clearLabelDirty([id]);
+    } catch (err) {
+      cloudOk = false;
+      await markLabelDirty([id]);
+      console.warn('[replace] 雲端上傳失敗，已排入待上傳', err);
+    }
+  } else {
+    await markLabelDirty([id]);
+  }
+
+  try { pipeline.setLabels(state.labels); } catch { /* ignore */ }
+  updateStats();
+  renderMatchList();
+  toast(cloudOk
+    ? `已取代檔案（${oldName || '舊檔'} → ${label.filename}），配對與名稱都保留`
+    : '已在本機取代；雲端暫時不可用，連線後會自動補上');
+  return { ok: true, hash, previousHash: oldHash, cloudOk };
 }
 
 /* ----------------------------------------------------- 稍後處理（延後配對） */
@@ -3171,6 +3356,35 @@ function bindEvents() {
   }
 
   /* 編輯標籤視窗 */
+  const replaceBtn = $('editLabelReplaceBtn');
+  const replaceInput = $('editLabelReplaceInput');
+  if (replaceBtn && replaceInput) {
+    replaceBtn.addEventListener('click', () => {
+      if (!state.editingLabelId) return;
+      replaceInput.value = '';
+      replaceInput.click();
+    });
+    replaceInput.addEventListener('change', async event => {
+      const file = event.target.files && event.target.files[0];
+      const id = state.editingLabelId;
+      if (!file || !id) return;
+      replaceBtn.disabled = true;
+      const originalText = replaceBtn.textContent;
+      replaceBtn.textContent = '📤 上傳中…';
+      try {
+        const result = await replaceLabelFile(id, file);
+        if (result.ok) closeEditLabelModal();
+      } catch (err) {
+        console.error('[replace] 取代失敗', err);
+        toast(`取代失敗：${humanizeCloudError(err.message)}`);
+      } finally {
+        replaceBtn.disabled = false;
+        replaceBtn.textContent = originalText;
+        replaceInput.value = '';
+      }
+    });
+  }
+
   $('editLabelSaveBtn').addEventListener('click', async () => {
     const id = state.editingLabelId;
     if (!id) return;
@@ -3485,6 +3699,12 @@ window.app = {
   syncAllToCloud,
   getLabelBlob,
   mergeRemoteLabels,
+  contentHash,
+  makeLabelId,
+  replaceLabelFile,
+  findSameNameConflicts,
+  replaceConflictsWithNewFiles,
+  applyPendingReplaceMatches,
   acceptSuggestion,
   acceptSelectedSuggestions,
   isSizeReview,

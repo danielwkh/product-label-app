@@ -57,7 +57,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'r2-cache-4';
+const BUILD = 'replace-1';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -697,6 +697,11 @@ export async function onRequestPost({ request, env }) {
         httpMetadata: { contentType: mime },
         customMetadata: { hash: hash || '', filename: originalName, ext, mime }
       });
+      // 「同一個標籤換檔案」：副檔名變了（例如 pdf → wdfx）就會是新 key，
+      // 舊物件要順手刪掉，否則 R2 會留下沒人參考的孤兒檔。
+      if (existing && existing.r2_key && existing.r2_key !== key) {
+        await env.LABELS.delete(existing.r2_key).catch(() => {});
+      }
     }
 
     const timestamp = now();

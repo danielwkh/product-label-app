@@ -204,6 +204,48 @@ check('記錄旗標，之後不會重複全表改寫', flagRow && flagRow.value 
 const healthAfter = await (await fresh.onRequestGet({ request: request('/api/health'), env })).json();
 check('/api/health 會回報 mimeFix 狀態（可在正式站確認遷移做完）', healthAfter.mimeFix === 'done', healthAfter.mimeFix);
 
+/* ------------- 5d. 同一個標籤「換檔案」（pdf → wdfx）要清掉舊物件 ------------- */
+console.log('\n=== 5d. 取代檔案（同一個 id 換內容／換格式）===');
+const replaceForm = new FormData();
+replaceForm.append('file', new File([new Uint8Array([0x25, 0x50, 0x44, 0x46, 1, 1, 1])], '換檔測試.pdf', { type: 'application/pdf' }), '換檔測試.pdf');
+replaceForm.append('id', 'replace-test-1');
+replaceForm.append('hash', 'hash-replace-old');
+replaceForm.append('filename', '換檔測試.pdf');
+replaceForm.append('ext', 'pdf');
+replaceForm.append('mime', 'application/pdf');
+let replaceRes = await api.onRequestPost({ request: request('/api/labels', { method: 'POST', body: replaceForm }), env });
+check('原始 PDF 上傳成功', replaceRes.status === 200, String(replaceRes.status));
+check('R2 有舊的 .pdf 物件', Boolean(await r2.head('labels/replace-test-1.pdf')), 'labels/replace-test-1.pdf');
+
+const replaceForm2 = new FormData();
+replaceForm2.append('file', new File([new Uint8Array([0x57, 0x44, 0x46, 0x58, 9, 9, 9])], '換檔測試.wdfx', { type: 'application/octet-stream' }), '換檔測試.wdfx');
+replaceForm2.append('id', 'replace-test-1');                       // 同一個標籤 id
+replaceForm2.append('hash', 'hash-replace-new');
+replaceForm2.append('filename', '換檔測試.wdfx');
+replaceForm2.append('ext', 'wdfx');
+replaceForm2.append('mime', 'application/octet-stream');
+replaceForm2.append('nameFromFile', '我改過的名字');                 // 使用者改過的名稱不能掉
+replaceForm2.append('productId', '1');
+replaceForm2.append('matchedProductName', '保留的配對商品');
+replaceForm2.append('matchSource', 'manual');
+replaceForm2.append('matchConfidence', 'high');
+replaceRes = await api.onRequestPost({ request: request('/api/labels', { method: 'POST', body: replaceForm2 }), env });
+check('換成 .wdfx 成功（同一個 id）', replaceRes.status === 200, String(replaceRes.status));
+check('新的 .wdfx 物件存在', Boolean(await r2.head('labels/replace-test-1.wdfx')), 'labels/replace-test-1.wdfx');
+check('舊的 .pdf 物件已刪除（不留孤兒檔）', !(await r2.head('labels/replace-test-1.pdf')), 'labels/replace-test-1.pdf');
+
+const replacedRow = await db.prepare('SELECT filename, mime, name_from_file AS nf, product_id AS pid, match_source AS src FROM labels WHERE id = ?')
+  .bind('replace-test-1').first();
+check('資料列已換成新檔名與新類型', replacedRow.filename === '換檔測試.wdfx' && replacedRow.mime === 'application/octet-stream',
+  `${replacedRow.filename} / ${replacedRow.mime}`);
+check('使用者改過的名稱有保留', replacedRow.nf === '我改過的名字', replacedRow.nf);
+check('原本的配對有保留（人工）', replacedRow.pid === 1 && replacedRow.src === 'manual',
+  `${replacedRow.pid} / ${replacedRow.src}`);
+const replacedFile = await api.onRequestGet({ request: request('/api/labels/replace-test-1/file'), env });
+check('下載拿到的是新檔（.wdfx 類型）', replacedFile.headers.get('content-type') === 'application/octet-stream',
+  replacedFile.headers.get('content-type'));
+await api.onRequestDelete({ request: request('/api/labels/replace-test-1', { method: 'DELETE' }), env });
+
 /* 6. 批次同步配對 */
 console.log('\n=== 6. 批次同步 174 筆配對 ===');
 const matchRows = uploaded.map((item, index) => ({
