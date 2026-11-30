@@ -56,7 +56,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'usage-2';
+const BUILD = 'usage-3';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -677,7 +677,7 @@ function wrapWithUsage(handler) {
     const response = await handler(ctx);
     try {
       const url = new URL(ctx.request.url);
-      await logUsage(ctx.env, ctx.request, {
+      const job = logUsage(ctx.env, ctx.request, {
         path: usagePathOf(url.pathname),
         status: response.status,
         rowsRead: Number(response.headers.get('x-d1-rows-read') || 0),
@@ -686,6 +686,9 @@ function wrapWithUsage(handler) {
         cache: response.headers.get('x-cache-hit') || response.headers.get('x-table-cache') || '',
         ms: Date.now() - started
       });
+      // 統計只是診斷用：能背景寫就背景寫（不拖慢使用者），不能就等它寫完
+      if (ctx.context && typeof ctx.context.waitUntil === 'function') ctx.context.waitUntil(job);
+      else await job;
     } catch { /* 統計失敗絕不影響主要回應 */ }
     return response;
   };
