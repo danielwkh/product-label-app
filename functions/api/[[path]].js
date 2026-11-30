@@ -57,7 +57,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'r2-cache-3';
+const BUILD = 'r2-cache-4';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -203,21 +203,29 @@ const LABELS_SQL = `SELECT id, filename, name_from_file AS nameFromFile, product
       FROM labels ORDER BY uploaded_at`;
 
 /** 讀商品表：先看 R2 快取，沒有才真的掃 D1（掃完順手寫回快取） */
-async function loadProducts(env, revision, context) {
+async function loadProducts(env, revision, stats) {
   const cached = await readTableCache(env, PRODUCTS_CACHE_KEY, revision);
-  if (cached) return cached;
+  if (cached) {
+    if (stats) stats.fromCache.push('products');
+    return cached;
+  }
   const result = await env.DB.prepare(PRODUCTS_SQL).all();
   const rows = result.results || [];
+  if (stats) stats.rowsRead += Number((result.meta && result.meta.rows_read) || rows.length);
   await writeTableCache(env, PRODUCTS_CACHE_KEY, revision, rows);
   return rows;
 }
 
 /** 讀標籤表：同上 */
-async function loadLabels(env, revision, context) {
+async function loadLabels(env, revision, stats) {
   const cached = await readTableCache(env, LABELS_CACHE_KEY, revision);
-  if (cached) return cached;
+  if (cached) {
+    if (stats) stats.fromCache.push('labels');
+    return cached;
+  }
   const result = await env.DB.prepare(LABELS_SQL).all();
   const rows = result.results || [];
+  if (stats) stats.rowsRead += Number((result.meta && result.meta.rows_read) || rows.length);
   await writeTableCache(env, LABELS_CACHE_KEY, revision, rows);
   return rows;
 }
@@ -314,14 +322,17 @@ export async function onRequestGet({ request, env, context }) {
 
   /* 只取標籤清單：先看 R2 快取（用 labels_revision 驗證），沒有才掃 D1 */
   if (url.pathname.endsWith('/api/labels')) {
+    const stats = { rowsRead: 1, fromCache: [] };   // readMeta 本身讀 1 列
     const meta = await readMeta(env, ['labels_revision']);
     const labelsRev = String(meta.labels_revision || '0');
-    const labels = await loadLabels(env, labelsRev, context);
+    const labels = await loadLabels(env, labelsRev, stats);
     return new Response(JSON.stringify({ labels, cloud: true, labelsRevision: labelsRev }), {
       headers: {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
-        'x-table-cache': 'revision-verified'
+        'x-table-cache': 'revision-verified',
+        'x-d1-rows-read': String(stats.rowsRead),
+        'x-cache-hit': stats.fromCache.join(',') || 'none'
       }
     });
   }
@@ -355,8 +366,9 @@ export async function onRequestGet({ request, env, context }) {
 
     // 兩張大表都先看 R2 快取：換了資料中心 / 快取過期時，只花 R2 讀取，
     // 不會再掃 22,481 列商品把 D1 每日額度燒掉。
-    const products = await loadProducts(env, revisionParts.products, context);
-    const labels = await loadLabels(env, revisionParts.labels, context);
+    const stats = { rowsRead: 2, fromCache: [] };   // readMeta 讀 2 列（商品/標籤版本）
+    const products = await loadProducts(env, revisionParts.products, stats);
+    const labels = await loadLabels(env, revisionParts.labels, stats);
     const payload = {
       products,
       labels,
@@ -371,6 +383,8 @@ export async function onRequestGet({ request, env, context }) {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'public, max-age=60',
         'x-data-revision': revision,
+        'x-d1-rows-read': String(stats.rowsRead),
+        'x-cache-hit': stats.fromCache.join(',') || 'none',
         etag
       }
     });

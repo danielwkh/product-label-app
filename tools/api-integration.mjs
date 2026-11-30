@@ -335,6 +335,25 @@ const writtenMeta = writtenNow && writtenNow.customMetadata ? writtenNow.customM
 check('快取物件有帶 revision metadata（健康檢查才不用下載整包）',
   Boolean(writtenMeta.revision), JSON.stringify(writtenMeta));
 
+// 讀取量要能被驗證（額度會不會爆，就看這個數字）
+const warmRes = await api.onRequestGet({ request: request('/api/bootstrap'), env });
+const warmRows = Number(warmRes.headers.get('x-d1-rows-read'));
+check('暖機後 bootstrap 只讀 2 列（版本號），不再掃 22,481 列', warmRows === 2, `${warmRows} 列`);
+check('bootstrap 會標示資料來自快取', /products/.test(warmRes.headers.get('x-cache-hit') || ''),
+  warmRes.headers.get('x-cache-hit'));
+const labelsRes = await api.onRequestGet({ request: request('/api/labels'), env });
+check('/api/labels 暖機後只讀 1 列', Number(labelsRes.headers.get('x-d1-rows-read')) === 1,
+  labelsRes.headers.get('x-d1-rows-read'));
+
+// 冷啟動（快取不存在）時，就要真的掃，並且如實回報
+await r2.delete('cache/products.json');
+const coldRes = await api.onRequestGet({ request: request('/api/bootstrap'), env });
+const coldRows = Number(coldRes.headers.get('x-d1-rows-read'));
+check('快取失效時會如實回報掃了多少列（>100）', coldRows > 100, `${coldRows} 列`);
+const againRes = await api.onRequestGet({ request: request('/api/bootstrap'), env });
+const againRows = Number(againRes.headers.get('x-d1-rows-read'));
+check('重建後又回到只讀 2 列', againRows === 2, `${againRows} 列`);
+
 // 健康檢查要能看出「快取在不在、新不新」——這是診斷額度爆掉的核心資訊
 const healthCache = await (await freshHealth.json().catch(() => ({})));
 const healthNow = await (await (await import('../functions/api/[[path]].js')).onRequestGet({ request: request('/api/health'), env })).json();
