@@ -920,7 +920,12 @@ async function loadCloudData() {
     const base = hasRemote
       ? `已連線雲端：${state.products.length.toLocaleString()} 個商品、${Object.keys(state.labels).length} 個標籤`
       : '已連線雲端；雲端目前沒有資料，可同步本機資料';
-    showStatus('cloudStatus', state.localWarning ? `${base}（本機快取寫入失敗：${state.localWarning}）` : base, state.localWarning ? 'warn' : '');
+    const staleNote = state.cloudStale
+      ? '　※ 今日雲端額度用完，這是「最後同步」的資料（唯讀），可正常瀏覽／預覽；改動會先存在本機，額度恢復後自動補送'
+      : '';
+    const warning = state.localWarning ? `（本機快取寫入失敗：${state.localWarning}）` : '';
+    showStatus('cloudStatus', `${base}${warning}${staleNote}`,
+      state.localWarning || state.cloudStale ? 'warn' : '');
     return true;
   } catch (err) {
     state.cloudEnabled = false;

@@ -56,7 +56,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'usage-4';
+const BUILD = 'usage-5';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -217,10 +217,22 @@ function usageState(env) {
   return st;
 }
 
+const usageFlushing = new WeakMap();
+
 async function flushUsage(env) {
   if (!env.LABELS) return;
+  if (usageFlushing.get(env.LABELS)) return;   // 已經有一輪在寫，等其他請求累加完再一次寫
   const st = usageState(env);
   if (!st.count) return;
+  usageFlushing.set(env.LABELS, true);
+  try {
+    await flushUsageOnce(env, st);
+  } finally {
+    usageFlushing.delete(env.LABELS);
+  }
+}
+
+async function flushUsageOnce(env, st) {
   const pending = { paths: [...st.byPath.values()], uas: [...st.byUa.values()] };
   st.byPath = new Map();
   st.byUa = new Map();
@@ -287,8 +299,10 @@ function recordUsage(env, request, info) {
   st.byUa.set(ukey, u);
 
   st.count += 1;
-  if (st.count >= 8 || Date.now() - st.since >= 15000) return flushUsage(env);
-  return Promise.resolve();
+  // 每小時一份彙總、而且每次請求都送出去（背景執行不影響回應）：
+  // 免費方案的 isolate 隨時會被回收，留在記憶體裡的量很容易掉，
+  // 「少算」就失去診斷價值，所以寧可多花 1 次 R2 讀寫。
+  return flushUsage(env);
 }
 
 /** 讀回最近 N 小時的用量，彙總成「端點 / 小時 / 來源」三種視角 */
