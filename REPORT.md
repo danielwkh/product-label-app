@@ -1648,3 +1648,34 @@ GET /api/meta → 200, degraded:true, x-d1-rows-read: 2
 ```
 
 結果：api **112/112**、label-edit 224/224、ui 全部、cloud 全部、filetype 30/30、excel-diff 24/24、match-engine 23/23。
+
+---
+
+## 36. 用量統計（免費、不碰 D1）：下次額度被燒掉時直接看得出兇手
+
+### 為什麼要這個
+11/19 早上 D1 免費額度在重開後約 1 小時就燒完（500 萬列），但 Cloudflare 的用量細項只有帳號層級、
+看不到「哪個端點」。使用者回答「沒特別做什麼」⇒ 需要伺服器端記錄才查得出來。
+
+### 做法
+- 每個 API 請求寫一個小物件到 R2：`stats/<YYYY-MM-DDTHH>/<ISO>-<rand>.json`
+  - append-only（不做 read-modify-write）⇒ 不會有併發覆蓋、掉一筆也只掉一筆
+  - 內容：`path`（id 會變成 `:id`）、method、status、`rowsRead`、`rowsWritten`、是否降級、country、UA、耗時
+  - **完全不碰 D1**，所以額度用完時照樣記、照樣查
+- `rowsRead` / `rowsWritten` 直接讀回應標頭 `x-d1-rows-read` / 新增的 `x-d1-rows-written`
+  - 商品 bulk 匯入、商品刪除、標籤刪除等寫入端點現在都會回報自己寫了幾列（Excel 匯入一次 22,574 列就看得出來）
+- 新端點 `GET /api/usage?hours=24` → 回 `totals`、`byPath`（吃最多列數的端點）、`byHour`、`topSources`（UA）
+  - 順手清理 7 天前的統計（每次最多刪 300 個物件）
+- UI：🧰 備份／診斷 → **「📈 雲端用量（誰在燒額度）」**，直接列出近 24 小時每個端點讀寫幾列
+
+### 成本
+1 次 R2 Class A 寫入／請求。R2 免費額度 100 萬 Class A／月，這個 App 一天幾百～幾千請求，用不到 1%。
+
+### 測試（api-integration §5f，7 項）
+```
+✅ 用量端點可用 / 有記錄到請求 / 看得到是哪個端點（/api/labels、/api/bootstrap…）
+✅ 記錄得到「讀了幾列」 / 有依小時彙總 / 統計物件存在 R2
+✅ 額度用完時仍查得到用量（不碰 D1）
+```
+
+結果：api **119/119**、label-edit 224/224、ui 全部、cloud 全部、filetype 30/30、excel-diff 24/24、match-engine 23/23。

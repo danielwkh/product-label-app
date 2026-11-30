@@ -3403,6 +3403,36 @@ function bindEvents() {
           const review = Object.values(state.labels).filter(l => l.matchConfidence === 'review').length;
           status.textContent = `重新配對完成：已配對 ${matched} 筆（待確認 ${review} 筆）`;
           toast(`已重新配對：${matched} 筆有配對`);
+        } else if (tool === 'usage') {
+          const out = $('toolsUsageOut');
+          if (out) out.textContent = '讀取用量中…';
+          const data = await api.usage(24);
+          const fmt = n => Number(n || 0).toLocaleString();
+          const lines = [];
+          lines.push(`近 ${data.hours || 24} 小時：${fmt(data.totals.requests)} 次請求`
+            + `、D1 讀 ${fmt(data.totals.rowsRead)} 列、寫 ${fmt(data.totals.rowsWritten)} 列`
+            + (data.totals.degraded ? `（其中 ${data.totals.degraded} 次是降級/額度用完）` : ''));
+          if (data.byPath && data.byPath.length) {
+            lines.push('');
+            lines.push('吃最多列數的端點：');
+            for (const row of data.byPath.slice(0, 6)) {
+              lines.push(`・${row.path}：讀 ${fmt(row.rowsRead)} 列／寫 ${fmt(row.rowsWritten)} 列（${fmt(row.requests)} 次）`);
+            }
+          }
+          if (data.byHour && data.byHour.length) {
+            lines.push('');
+            lines.push('近幾小時：');
+            for (const row of data.byHour.slice(0, 6)) {
+              lines.push(`・${row.hour}Z：讀 ${fmt(row.rowsRead)} 列／寫 ${fmt(row.rowsWritten)} 列（${fmt(row.requests)} 次）`);
+            }
+          }
+          if (data.topSources && data.topSources.length) {
+            lines.push('');
+            lines.push('來源（User-Agent）：');
+            for (const row of data.topSources) lines.push(`・${row.ua}：${fmt(row.requests)} 次、讀 ${fmt(row.rowsRead)} 列`);
+          }
+          if (out) out.textContent = lines.join('\n');
+          status.textContent = '用量統計寫在 R2（stats/），不佔用 D1 額度。';
         } else if (tool === 'diagnose') {
           const { unmatched, noCandidate } = exportDiagnostics();
           status.textContent = `診斷完成：${unmatched} 筆未配對，其中 ${noCandidate} 筆在商品庫找不到接近的商品`;

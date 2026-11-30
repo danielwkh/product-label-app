@@ -59,6 +59,10 @@ export function createApi({ base = './api/', fetchImpl } = {}) {
       return request('labels', { timeoutMs: 30000 });
     },
 
+    async usage(hours = 24) {
+      return request(`usage?hours=${encodeURIComponent(hours)}`, { timeoutMs: 30000 });
+    },
+
     async bootstrap(revision) {
       const suffix = revision ? `?rev=${encodeURIComponent(revision)}` : '';
       return request(`bootstrap${suffix}`, { timeoutMs: 60000 });

@@ -17,11 +17,10 @@
  * 4. /api/labels/:id/file 支援 HTTP Range，PDF.js 在手機上載入大檔更穩定。
  */
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
-  });
+function json(data, status = 200, extraHeaders = null) {
+  const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
+  if (extraHeaders) Object.assign(headers, extraHeaders);
+  return new Response(JSON.stringify(data), { status, headers });
 }
 
 function now() {
@@ -57,7 +56,7 @@ const D1_BATCH_SIZE = 50;
 let schemaReady = false;
 let schemaError = null;
 
-const BUILD = 'resilient-1';
+const BUILD = 'usage-1';
 
 const isQuotaError = message => /exceeded|free tier|row read|daily|1101|quota/i.test(String(message || ''));
 
@@ -156,6 +155,132 @@ async function ensureSchema(env) {
 function isQuotaOrDbError(err) {
   const msg = String((err && err.message) || err || '');
   return /exceeded D1|daily row read|daily row write|daily storage|D1_ERROR/i.test(msg);
+}
+
+/**
+ * 用量統計（只寫 R2，完全不碰 D1）。
+ * 目的：下一次「D1 免費額度又被燒完」時，能直接看到是哪個端點、哪個小時、讀了幾列。
+ *
+ * 做法：一個請求一個小物件 stats/<YYYY-MM-DDTHH>/<ISO>-<rand>.json（append-only）。
+ *   - 不做 read-modify-write ⇒ 不會有併發覆蓋問題，單筆失敗也只掉那一筆
+ *   - 成本：1 次 R2 Class A 寫入／請求（免費額度 100 萬次/月）
+ * 用 await 而不是 context.waitUntil：這個專案已經吃過「waitUntil 沒真的寫成功」的虧。
+ */
+const USAGE_PREFIX = 'stats/';
+
+function usagePathOf(pathname) {
+  // 已知的動作名稱保留原樣，其他才當成 id（否則 /api/products/bulk 會被誤記成 /api/products/:id）
+  const known = new Set(['bulk', 'delete', 'sync', 'file', 'usage', 'health', 'meta', 'bootstrap', 'labels', 'products']);
+  return pathname
+    .split('/')
+    .map((seg, i, arr) => (i > 1 && arr[1] === 'api' && seg && !known.has(seg) && !/^\d+$/.test(seg) ? ':id' : seg))
+    .join('/');
+}
+
+async function logUsage(env, request, info) {
+  if (!env.LABELS) return;
+  try {
+    const at = new Date();
+    const iso = at.toISOString();
+    const hour = iso.slice(0, 13);
+    const rand = Math.random().toString(36).slice(2, 8);
+    const body = JSON.stringify({
+      t: iso,
+      path: info.path,
+      method: request.method,
+      status: info.status || 0,
+      rowsRead: info.rowsRead || 0,
+      rowsWritten: info.rowsWritten || 0,
+      ms: info.ms || 0,
+      cache: info.cache || '',
+      degraded: info.degraded ? 1 : 0,
+      country: (request.headers.get('cf-ipcountry') || '').slice(0, 4),
+      ua: (request.headers.get('user-agent') || '').slice(0, 70)
+    });
+    await env.LABELS.put(`${USAGE_PREFIX}${hour}/${iso}-${rand}.json`, body, {
+      httpMetadata: { contentType: 'application/json; charset=utf-8' }
+    });
+  } catch (err) {
+    console.warn('logUsage failed', String((err && err.message) || err));
+  }
+}
+
+/** 讀回最近 N 小時的用量，彙總成「端點 / 小時 / 來源」三種視角 */
+async function readUsage(env, hours = 24, { keepHours = 168 } = {}) {
+  if (!env.LABELS) return { enabled: false };
+  const nowMs = Date.now();
+  const wanted = [];
+  for (let i = 0; i < Math.min(Math.max(hours, 1), 72); i += 1) {
+    wanted.push(new Date(nowMs - i * 3600 * 1000).toISOString().slice(0, 13));
+  }
+  const totals = { requests: 0, rowsRead: 0, rowsWritten: 0, degraded: 0 };
+  const byPath = new Map();
+  const byHour = new Map();
+  const byUa = new Map();
+  let scanned = 0;
+  for (const hour of wanted) {
+    let cursor;
+    let listed;
+    do {
+      listed = await env.LABELS.list({ prefix: `${USAGE_PREFIX}${hour}/`, limit: 500, ...(cursor ? { cursor } : {}) });
+      for (const item of listed.objects || []) {
+        if (scanned >= 4000) break;
+        scanned += 1;
+        try {
+          const obj = await env.LABELS.get(item.key);
+          if (!obj) continue;
+          const row = JSON.parse(await obj.text());
+          const path = row.path || '?';
+          totals.requests += 1;
+          totals.rowsRead += row.rowsRead || 0;
+          totals.rowsWritten += row.rowsWritten || 0;
+          if (row.degraded) totals.degraded += 1;
+          const p = byPath.get(path) || { path, requests: 0, rowsRead: 0, rowsWritten: 0 };
+          p.requests += 1; p.rowsRead += row.rowsRead || 0; p.rowsWritten += row.rowsWritten || 0;
+          byPath.set(path, p);
+          const h = byHour.get(hour) || { hour, requests: 0, rowsRead: 0, rowsWritten: 0 };
+          h.requests += 1; h.rowsRead += row.rowsRead || 0; h.rowsWritten += row.rowsWritten || 0;
+          byHour.set(hour, h);
+          const ua = row.ua || '(unknown)';
+          const u = byUa.get(ua) || { ua, requests: 0, rowsRead: 0 };
+          u.requests += 1; u.rowsRead += row.rowsRead || 0;
+          byUa.set(ua, u);
+        } catch { /* 壞掉的單筆略過 */ }
+      }
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor && scanned < 4000);
+  }
+
+  // 順手清掉舊統計（避免 R2 一直長大）：只刪超過 keepHours 的整個小時資料夾
+  try {
+    const cutoff = new Date(nowMs - keepHours * 3600 * 1000).toISOString().slice(0, 13);
+    const old = await env.LABELS.list({ prefix: USAGE_PREFIX, limit: 1000 });
+    const staleHours = new Set();
+    for (const item of old.objects || []) {
+      const hour = item.key.slice(USAGE_PREFIX.length, USAGE_PREFIX.length + 13);
+      if (hour && hour < cutoff) staleHours.add(hour);
+    }
+    let pruned = 0;
+    for (const hour of [...staleHours].slice(0, 6)) {
+      const bucket = await env.LABELS.list({ prefix: `${USAGE_PREFIX}${hour}/`, limit: 1000 });
+      for (const item of bucket.objects || []) {
+        if (pruned >= 300) break;
+        await env.LABELS.delete(item.key).catch(() => {});
+        pruned += 1;
+      }
+    }
+  } catch { /* 清理失敗不影響統計 */ }
+
+  const sortByRead = list => list.sort((a, b) => b.rowsRead - a.rowsRead);
+  return {
+    enabled: true,
+    hours,
+    scannedObjects: scanned,
+    totals,
+    byPath: sortByRead([...byPath.values()]),
+    byHour: [...byHour.values()].sort((a, b) => (a.hour < b.hour ? 1 : -1)),
+    topSources: sortByRead([...byUa.values()]).slice(0, 5)
+  };
 }
 
 /*
@@ -266,7 +391,7 @@ async function cacheStatus(env, expectedProductsRev, expectedLabelsRev) {
 
 /* --------------------------------------------------------------- GET */
 
-export async function onRequestGet({ request, env, context }) {
+async function handleGet({ request, env, context }) {
   const url = new URL(request.url);
 
   if (url.pathname.endsWith('/api/health')) {
@@ -510,9 +635,46 @@ export async function onRequestGet({ request, env, context }) {
   return json({ error: 'Not found' }, 404);
 }
 
+/* ------------------------------------------------ 用量統計端點 + 包裝 */
+
+function wrapWithUsage(handler) {
+  return async ctx => {
+    const started = Date.now();
+    const response = await handler(ctx);
+    try {
+      const url = new URL(ctx.request.url);
+      await logUsage(ctx.env, ctx.request, {
+        path: usagePathOf(url.pathname),
+        status: response.status,
+        rowsRead: Number(response.headers.get('x-d1-rows-read') || 0),
+        rowsWritten: Number(response.headers.get('x-d1-rows-written') || 0),
+        degraded: response.headers.get('x-degraded') === '1',
+        cache: response.headers.get('x-cache-hit') || response.headers.get('x-table-cache') || '',
+        ms: Date.now() - started
+      });
+    } catch { /* 統計失敗絕不影響主要回應 */ }
+    return response;
+  };
+}
+
+export const onRequestPost = wrapWithUsage(async ctx => handlePost(ctx));
+export const onRequestPatch = wrapWithUsage(async ctx => handlePatch(ctx));
+export const onRequestDelete = wrapWithUsage(async ctx => handleDelete(ctx));
+
+export const onRequestGet = wrapWithUsage(async ctx => {
+  const url = new URL(ctx.request.url);
+  if (url.pathname.endsWith('/api/usage')) {
+    const hours = Number(url.searchParams.get('hours') || 24);
+    const summary = await readUsage(ctx.env, Number.isFinite(hours) ? hours : 24);
+    if (!summary.enabled) return json({ error: 'R2 binding LABELS is not configured' }, 503);
+    return json(summary);
+  }
+  return handleGet(ctx);
+});
+
 /* --------------------------------------------------------------- POST */
 
-export async function onRequestPost({ request, env }) {
+async function handlePost({ request, env }) {
   const url = new URL(request.url);
   if (!env.DB) return json({ error: 'D1 binding DB is not configured' }, 503);
 
@@ -542,7 +704,8 @@ export async function onRequestPost({ request, env }) {
       written += statements.length;
     }
     if (written || replace) await bumpRevision(env, 'products_revision');
-    return json({ ok: true, count: written, mode: replace ? 'replace' : 'merge' });
+    return json({ ok: true, count: written, mode: replace ? 'replace' : 'merge' },
+      200, { 'x-d1-rows-written': String(written) });
   }
 
   /* 刪除指定商品（Excel 增量匯入：只送「已從 Excel 移除」的那幾筆） */
@@ -571,7 +734,8 @@ export async function onRequestPost({ request, env }) {
       await bumpRevision(env, 'products_revision');
     }
     if (unlinkedLabels) await bumpRevision(env, 'labels_revision');
-    return json({ ok: true, deletedProducts, unlinkedLabels });
+    return json({ ok: true, deletedProducts, unlinkedLabels },
+      200, { 'x-d1-rows-written': String(deletedProducts + unlinkedLabels) });
   }
 
   /* 批次更新配對結果 */
@@ -804,7 +968,7 @@ export async function onRequestPost({ request, env }) {
 
 /* --------------------------------------------------------------- PATCH */
 
-export async function onRequestPatch({ request, env }) {
+async function handlePatch({ request, env }) {
   const url = new URL(request.url);
   if (!env.DB) return json({ error: 'D1 binding DB is not configured' }, 503);
   if (!url.pathname.includes('/api/labels/')) return json({ error: 'Not found' }, 404);
@@ -866,7 +1030,7 @@ export async function onRequestPatch({ request, env }) {
 
 /* --------------------------------------------------------------- DELETE */
 
-export async function onRequestDelete({ request, env }) {
+async function handleDelete({ request, env }) {
   const url = new URL(request.url);
   if (!env.DB) return json({ error: 'D1 binding DB is not configured' }, 503);
   if (!url.pathname.includes('/api/labels/')) return json({ error: 'Not found' }, 404);

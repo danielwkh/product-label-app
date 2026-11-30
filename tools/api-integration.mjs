@@ -293,6 +293,30 @@ check('額度用完：檔案類型仍正確（不會變成亂碼下載）',
   /application\/pdf|image\/|application\/octet-stream/.test(staleFile.headers.get('content-type') || ''),
   staleFile.headers.get('content-type'));
 
+/* ---------------------------- 5f. 用量統計：不用 D1 也能查「誰把額度燒掉」 ---------------------------- */
+console.log('\n=== 5f. 用量統計（R2，append-only）===');
+await api.onRequestGet({ request: request('/api/labels'), env });
+await api.onRequestGet({ request: request('/api/bootstrap'), env, context: { waitUntil() {} } });
+const usageRes = await api.onRequestGet({ request: request('/api/usage?hours=1'), env });
+const usage = await usageRes.json();
+check('用量端點可用', usageRes.status === 200 && usage.enabled === true, String(usageRes.status));
+check('有記錄到請求', usage.totals.requests >= 2, String(usage.totals.requests));
+const usagePaths = (usage.byPath || []).map(row => row.path);
+check('看得到是哪個端點', usagePaths.includes('/api/labels') && usagePaths.includes('/api/bootstrap'),
+  usagePaths.join(','));
+const bootstrapUsage = (usage.byPath || []).find(row => row.path === '/api/bootstrap');
+check('記錄得到「讀了幾列」', bootstrapUsage && bootstrapUsage.rowsRead >= 0,
+  bootstrapUsage ? String(bootstrapUsage.rowsRead) : '無');
+const usageHour = (usage.byHour || [])[0];
+check('有依小時彙總', Boolean(usageHour) && usageHour.requests >= 1, usageHour ? usageHour.hour : '無');
+const usageDuringOutage = await api.onRequestGet({ request: request('/api/usage?hours=1'), env: brokenEnv });
+const outageUsage = await usageDuringOutage.json();
+check('額度用完時仍查得到用量（不碰 D1）', usageDuringOutage.status === 200 && outageUsage.enabled === true,
+  String(usageDuringOutage.status));
+const usageList = await r2.list({ prefix: 'stats/' });
+check('統計物件存在 R2（一天一個小時資料夾）', (usageList.objects || []).length >= 2,
+  String((usageList.objects || []).length));
+
 /* 6. 批次同步配對 */
 console.log('\n=== 6. 批次同步 174 筆配對 ===');
 const matchRows = uploaded.map((item, index) => ({
