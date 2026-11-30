@@ -2431,9 +2431,9 @@ function renderMatchList() {
       banner.style.display = '';
       const sameContent = [...dups.values()].filter(info => info.type === 'content').length;
       const sameName = [...dups.values()].filter(info => info.type === 'name').length;
-      if (text) text.innerHTML = `🔁 發現 <b>${dupGroups}</b> 組重複，共 <b>${dupExtras.length}</b> 筆是多餘的`
-        + `（內容完全相同 ${sameContent} 筆、同名不同檔 ${sameName} 筆，例如 PDF 與轉檔後的 .wdfx）。`
-        + '<br>「同名不同檔」請用每一筆的「保留這筆」決定要留哪個格式，再按「每組只留一筆」會依〔人工配對 → 已配對 → 最新上傳〕自動選。';
+      if (text) text.innerHTML = `<b>${dupGroups}</b> 組重複、<b>${dupExtras.length}</b> 筆多餘`
+        + `（同內容 ${sameContent} · 同名不同檔 ${sameName}）`
+        + '<br>要指定留哪一筆，用卡片上的「保留這筆」。';
     } else if (!dupExtras.length) {
       banner.style.display = 'none';
     } else {
@@ -2457,8 +2457,9 @@ function renderMatchList() {
         <label class="label-check" aria-label="選取此標籤"><input class="match-check" type="checkbox" data-label-id="${escapeHtml(l.id)}" ${selected ? 'checked' : ''}></label>
         <div class="fname">${escapeHtml(l.nameFromFile || l.filename)}</div>
       </div>
+      ${linked ? `<div class="linked-line">✅ 已配對：<span class="txt">${escapeHtml(linked)}</span></div>` : ''}
       <div class="meta">
-        ${linked ? `<span class="tag-ok">已配對：${escapeHtml(linked)}</span>` : '<span class="tag-no">未配對</span>'}
+        ${linked ? '' : '<span class="tag-no">未配對</span>'}
         ${manual ? '<span class="tag-warn">人工鎖定</span>' : ''}
         ${l.matchConfidence === 'review' ? '<span class="tag-warn">待確認</span>' : ''}
         ${l.deferred ? '<span class="tag-warn">⏳ 已延後</span>' : ''}

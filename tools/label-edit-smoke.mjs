@@ -1070,6 +1070,49 @@ check('沒有動到不同檔名的標籤', Boolean(state.labels['nw-other']), '�
 check('有刪掉東西（不是空按）', Object.keys(state.labels).length < removedBefore,
   `${removedBefore} → ${Object.keys(state.labels).length}`);
 
+/* ------------------------------- 22. UI：貨品名稱全部顯示、按鈕變矮不用捲 */
+console.log('\n=== 22. 貨品名稱完整顯示（不再擠在小標籤裡）===');
+const longProductName = '匯多恆麥香酥餅香蔥味 500g#081247 家庭號大包裝買二送一促銷組合';
+state.labels = {
+  'ui-long': {
+    id: 'ui-long', filename: '匯多恆麥香酥餅_標籤_7x4cm.pdf', nameFromFile: '匯多恆麥香酥餅香蔥味 500g#081247',
+    hash: 'uih1', ext: 'pdf', kind: 'pdf', mime: 'application/pdf',
+    productId: 5, matchedProductName: longProductName, matchSource: 'manual', uploaded: true, remote: true
+  },
+  'ui-none': {
+    id: 'ui-none', filename: '未配對的_標籤_7x4cm.pdf', nameFromFile: '未配對的',
+    hash: 'uih2', ext: 'pdf', kind: 'pdf', mime: 'application/pdf', uploaded: true, remote: true
+  }
+};
+state.matchFilter = 'all';
+state.matchQuery = '';
+state.selectedLabelIds = new Set();
+keepNewestApp.renderMatchList();
+
+const linkedLine = document.querySelector('.label-item .linked-line');
+check('已配對的商品名獨立成一行', Boolean(linkedLine), linkedLine ? 'ok' : '找不到');
+check('商品名稱全部顯示（沒有 … 截斷）', linkedLine
+  && linkedLine.textContent.includes(longProductName) && !linkedLine.textContent.includes('…'),
+  linkedLine ? linkedLine.textContent.slice(0, 40) : '無');
+const longCard = linkedLine && linkedLine.closest('.label-item');
+const longFname = longCard && longCard.querySelector('.fname');
+check('檔名／名稱那一行也完整保留', longFname && !longFname.textContent.includes('…'),
+  longFname ? longFname.textContent : '無');
+check('未配對的卡片不顯示已配對行', document.querySelectorAll('.label-item .linked-line').length === 1,
+  String(document.querySelectorAll('.label-item .linked-line').length));
+
+// 按鈕尺寸：確認 CSS 已縮小（jsdom 不做版面，但可以讀樣式表規則）
+const cssText = Array.from(document.querySelectorAll('style')).map(el => el.textContent).join('\n');
+check('批次按鈕改成 3 欄（省一列）', /\.bulk-actions\{[^}]*grid-template-columns:1fr 1fr 1fr/.test(cssText),
+  'grid 3 欄');
+check('小按鈕最小高度 30px', /\.btn-sm\{[^}]*min-height:30px/.test(cssText), '30px');
+check('備份列三顆同一排（30%）', /\.format-row \.btn\{[^}]*flex:1 1 30%/.test(cssText), '30%');
+check('卡片按鈕最小寬 84px', /\.label-actions \.btn\{[^}]*min-width:84px/.test(cssText), '84px');
+check('主色按鈕不再整排獨佔（卡片按鈕排得進同一排）',
+  /\.label-actions \.btn,[^{]*\.format-row \.btn[^{]*\{width:auto\}/.test(cssText), 'width:auto');
+check('預覽標題最多 2 行、不再切字', /\.preview-head h3\{[^}]*line-clamp:2/.test(cssText)
+  && !/\.preview-head h3\{[^}]*text-overflow:ellipsis/.test(cssText), '2 行');
+
 /* --------------------------------------------------------- 結果 */
 const failed = results.filter(r => !r.ok);
 console.log(`\n=== 結果：${results.length - failed.length} / ${results.length} 通過 ===`);
